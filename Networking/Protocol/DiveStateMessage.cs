@@ -9,7 +9,9 @@ namespace DiveOrDieCoop.Networking.Protocol
 		AddNewEncounter,
 		AddEventCount,
 		AddExperiencePoints,
-		DestroyCollectible
+		DestroyCollectible,
+		CollectBlackBox,
+		IllusionCompleted
 	}
 
 	public sealed class DiveStateSyncMessage

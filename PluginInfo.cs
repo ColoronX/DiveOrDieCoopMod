@@ -6,7 +6,7 @@ namespace DiveOrDieCoop
 
 		public const string NAME = "DiveOrDieCoop";
 
-		public const string VERSION = "0.0.2";
+		public const string VERSION = "0.1.0";
 	}
 }
 

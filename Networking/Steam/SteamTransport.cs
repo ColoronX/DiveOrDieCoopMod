@@ -19,7 +19,9 @@ namespace DiveOrDieCoop.Networking.Steam
 		public event Action<RejectMessage> ConnectionRejected;
 		public event Action<Exception> TransportError;
 
-		private const int P2PChannel = 0;
+		private const int ReliableChannel = 0;
+		private const int UnreliableChannel = 1;
+		private const int MaxUnreliablePayloadBytes = 1100;
 
 		private sealed class SteamPeer
 		{
@@ -35,6 +37,7 @@ namespace DiveOrDieCoop.Networking.Steam
 
 		private Callback<P2PSessionRequest_t> _sessionRequestCallback;
 		private Callback<P2PSessionConnectFail_t> _sessionConnectFailCallback;
+		private Callback<LobbyChatUpdate_t> _lobbyChatUpdateCallback;
 
 		private HostStartParams _hostParams;
 		private ClientConnectParams _clientParams;
@@ -42,11 +45,13 @@ namespace DiveOrDieCoop.Networking.Steam
 		private int _nextPeerId = 1;
 		private bool _disposed;
 		private bool _clientPeerRaised;
+		private byte[] _readBuffer = new byte[4096];
 
 		public SteamTransport()
 		{
 			_sessionRequestCallback = Callback<P2PSessionRequest_t>.Create(OnP2PSessionRequest);
 			_sessionConnectFailCallback = Callback<P2PSessionConnectFail_t>.Create(OnP2PSessionConnectFail);
+			_lobbyChatUpdateCallback = Callback<LobbyChatUpdate_t>.Create(OnLobbyChatUpdate);
 		}
 
 		public void StartHost(HostStartParams startParams)
@@ -90,32 +95,35 @@ namespace DiveOrDieCoop.Networking.Steam
 				PlayerName = _clientParams.LocalPlayerName
 			}.ToNetMessage().Serialize();
 
-			if (!SteamNetworking.SendP2PPacket(_hostSteamId, helloBytes, (uint)helloBytes.Length, EP2PSend.k_EP2PSendReliable, P2PChannel))
+			if (!SteamNetworking.SendP2PPacket(_hostSteamId, helloBytes, (uint)helloBytes.Length, EP2PSend.k_EP2PSendReliable, ReliableChannel))
 			{
 				State = ConnectionState.Disconnected;
 				TransportError?.Invoke(new Exception("Failed to send Steam handshake."));
 			}
 		}
 
-		public void Send(int peerId, NetMessage message)
+		public void Send(int peerId, NetMessage message, bool reliable = true)
 		{
 			if (message == null || !SteamRuntime.IsInitialized) return;
 
 			byte[] payload = message.Serialize();
+			bool useUnreliable = !reliable && payload.Length <= MaxUnreliablePayloadBytes;
+			EP2PSend sendType = useUnreliable ? EP2PSend.k_EP2PSendUnreliableNoDelay : EP2PSend.k_EP2PSendReliable;
+			int channel = useUnreliable ? UnreliableChannel : ReliableChannel;
 
 			if (IsHost)
 			{
 				if (!_peersById.TryGetValue(peerId, out SteamPeer peer)) return;
-				SteamNetworking.SendP2PPacket(peer.SteamId, payload, (uint)payload.Length, EP2PSend.k_EP2PSendReliable, P2PChannel);
+				SteamNetworking.SendP2PPacket(peer.SteamId, payload, (uint)payload.Length, sendType, channel);
 			}
 			else
 			{
 				if (peerId != PeerInfo.HostPeerId || _hostSteamId == CSteamID.Nil) return;
-				SteamNetworking.SendP2PPacket(_hostSteamId, payload, (uint)payload.Length, EP2PSend.k_EP2PSendReliable, P2PChannel);
+				SteamNetworking.SendP2PPacket(_hostSteamId, payload, (uint)payload.Length, sendType, channel);
 			}
 		}
 
-		public void SendToHost(NetMessage message) => Send(PeerInfo.HostPeerId, message);
+		public void SendToHost(NetMessage message, bool reliable = true) => Send(PeerInfo.HostPeerId, message, reliable);
 
 		public void Pump()
 		{
@@ -123,21 +131,31 @@ namespace DiveOrDieCoop.Networking.Steam
 
 			try
 			{
-				while (SteamNetworking.IsP2PPacketAvailable(out uint msgSize, P2PChannel))
-				{
-					byte[] buffer = new byte[msgSize];
-					if (!SteamNetworking.ReadP2PPacket(buffer, msgSize, out uint bytesRead, out CSteamID remoteSteamId, P2PChannel)) break;
-
-					NetMessage message;
-					using (MemoryStream ms = new MemoryStream(buffer, 0, (int)bytesRead, false))
-						message = NetMessage.ReadFrom(ms);
-
-					if (message != null) ProcessIncomingMessage(remoteSteamId, message);
-				}
+				PumpChannel(ReliableChannel);
+				PumpChannel(UnreliableChannel);
 			}
 			catch (Exception ex)
 			{
 				if (!_disposed) TransportError?.Invoke(ex);
+			}
+		}
+
+		private void PumpChannel(int channel)
+		{
+			while (SteamNetworking.IsP2PPacketAvailable(out uint msgSize, channel))
+			{
+				if (_readBuffer.Length < msgSize)
+					_readBuffer = new byte[msgSize];
+
+				if (!SteamNetworking.ReadP2PPacket(_readBuffer, msgSize, out uint bytesRead, out CSteamID remoteSteamId, channel))
+					break;
+
+				NetMessage message;
+				using (MemoryStream ms = new MemoryStream(_readBuffer, 0, (int)bytesRead, false))
+					message = NetMessage.ReadFrom(ms);
+
+				if (message != null)
+					ProcessIncomingMessage(remoteSteamId, message);
 			}
 		}
 
@@ -157,6 +175,18 @@ namespace DiveOrDieCoop.Networking.Steam
 						{
 							Reason = RejectReason.ProtocolMismatch,
 							Detail = "Protocol version mismatch."
+						}.ToNetMessage());
+						try { SteamNetworking.CloseP2PSessionWithUser(remoteSteamId); } catch { }
+						return;
+					}
+
+					string busyReason = _hostParams.BusyReasonProvider?.Invoke();
+					if (!string.IsNullOrEmpty(busyReason))
+					{
+						SendRawToSteamId(remoteSteamId, new RejectMessage
+						{
+							Reason = RejectReason.HostBusy,
+							Detail = busyReason
 						}.ToNetMessage());
 						try { SteamNetworking.CloseP2PSessionWithUser(remoteSteamId); } catch { }
 						return;
@@ -265,7 +295,7 @@ namespace DiveOrDieCoop.Networking.Steam
 		{
 			if (!SteamRuntime.IsInitialized || target == CSteamID.Nil || message == null) return;
 			byte[] payload = message.Serialize();
-			SteamNetworking.SendP2PPacket(target, payload, (uint)payload.Length, EP2PSend.k_EP2PSendReliable, P2PChannel);
+			SteamNetworking.SendP2PPacket(target, payload, (uint)payload.Length, EP2PSend.k_EP2PSendReliable, ReliableChannel);
 		}
 
 		private void OnP2PSessionRequest(P2PSessionRequest_t callback)
@@ -307,6 +337,27 @@ namespace DiveOrDieCoop.Networking.Steam
 			}
 
 			PeerDisconnected?.Invoke(PeerInfo.HostPeerId, $"Lost connection to host (error {callback.m_eP2PSessionError})");
+		}
+
+		private void OnLobbyChatUpdate(LobbyChatUpdate_t callback)
+		{
+			if (_disposed || !IsHost) return;
+
+			CSteamID currentLobby = SteamLobbyManager.Instance != null ? SteamLobbyManager.Instance.CurrentLobby : CSteamID.Nil;
+			if (currentLobby == CSteamID.Nil || callback.m_ulSteamIDLobby != currentLobby.m_SteamID)
+				return;
+
+			const uint leaveMask =
+				(uint)EChatMemberStateChange.k_EChatMemberStateChangeLeft |
+				(uint)EChatMemberStateChange.k_EChatMemberStateChangeDisconnected |
+				(uint)EChatMemberStateChange.k_EChatMemberStateChangeKicked |
+				(uint)EChatMemberStateChange.k_EChatMemberStateChangeBanned;
+
+			if ((callback.m_rgfChatMemberStateChange & leaveMask) == 0)
+				return;
+
+			if (_peersBySteamId.TryGetValue(callback.m_ulSteamIDUserChanged, out SteamPeer peer))
+				RemovePeer(peer.PeerId, "left Steam lobby");
 		}
 
 		public void RemovePeer(int peerId, string reason = "Peer disconnected")
@@ -379,6 +430,8 @@ namespace DiveOrDieCoop.Networking.Steam
 				_sessionRequestCallback = null;
 				_sessionConnectFailCallback?.Unregister();
 				_sessionConnectFailCallback = null;
+				_lobbyChatUpdateCallback?.Unregister();
+				_lobbyChatUpdateCallback = null;
 			}
 			catch { }
 		}

@@ -1,11 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
 using DiveOrDieCoop.Networking;
-using DiveOrDieCoop.UI;
+using DiveOrDieCoop.Networking.LAN;
+#if STEAMWORKS_NET
+using DiveOrDieCoop.Networking.Steam;
+using Steamworks;
+#endif
 using HarmonyLib;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
 using UnityEngine.UI;
 
 namespace DiveOrDieCoop.Patches
@@ -19,9 +26,17 @@ namespace DiveOrDieCoop.Patches
 
 	public enum CoopMenuState
 	{
-		Root,       // [ CO-OP ]
-		HostOrJoin, // [ HOST ] [ JOIN ]
-		SteamOrLan  // [ STEAM ] [ LAN ]
+		Root,           // [ CO-OP ]
+		HostOrJoin,     // [ HOST ] [ JOIN ]
+		HostSteamOrLan, // [ STEAM ] [ LAN ] -> Slot picker & Host
+		JoinSteamOrLan  // [ STEAM ] [ LAN ] -> Native button list (Steam / LAN)
+	}
+
+	public enum NativeJoinListMode
+	{
+		None,
+		Steam,
+		Lan
 	}
 
 	[HarmonyPatch(typeof(MainMenu))]
@@ -32,6 +47,9 @@ namespace DiveOrDieCoop.Patches
 
 		private static Button _btn1;
 		private static Button _btn2;
+		private static Button _templateBtn;
+		private static Transform _menuParent;
+		private static List<Button> _mainButtons;
 		private static CoopMenuState _currentState = CoopMenuState.Root;
 
 		private static Vector2 _fullSize;
@@ -39,19 +57,25 @@ namespace DiveOrDieCoop.Patches
 		private static Vector2 _centerPos;
 		private static Vector2 _leftPos;
 		private static Vector2 _rightPos;
+		private static float _stepY;
 
-		// One-frame suppression so the outside-click watcher never re-evaluates
-		// the exact same click that a coop button's own onClick just handled.
 		private static bool _suppressClickCheck;
 		private static readonly List<RaycastResult> _raycastResultsBuffer = new List<RaycastResult>();
-
-		// True from the moment OpenSlotGroup() is called for a coop host/join flow
-		// until a slot is chosen (or the player backs out). While true the outside-click
-		// watcher must not touch IsHostCoopMode/CurrentHostMode at all — clicking a save
-		// slot button is not a click on _btn1/_btn2 and would otherwise be misread as
-		// "clicked outside the coop menu", silently cancelling the host/join intent
-		// before ChooseSlot_Prefix ever reads it.
 		private static bool _slotSelectionActive;
+
+		// Native Join button list state (uses only cloned MainMenu buttons)
+		private static NativeJoinListMode _joinListMode = NativeJoinListMode.None;
+		private static readonly List<Button> _hiddenMainButtons = new List<Button>();
+		private static readonly List<Button> _joinListButtons = new List<Button>();
+		private static readonly object _lanLock = new object();
+		private static readonly List<DiscoveredHost> _discoveredLanHosts = new List<DiscoveredHost>();
+		private static CancellationTokenSource _lanCts;
+		private static volatile bool _isLanDiscovering;
+		private static volatile bool _lanListDirty;
+		private static bool _wasLanDiscovering;
+		private static bool _wasSteamRefreshing;
+		private static ConnectionState _lastNetState = ConnectionState.Disconnected;
+		private static string _lastSteamStatus = string.Empty;
 
 		[HarmonyPatch("Start")]
 		[HarmonyPostfix]
@@ -64,17 +88,21 @@ namespace DiveOrDieCoop.Patches
 				_currentState = CoopMenuState.Root;
 				_suppressClickCheck = false;
 				_slotSelectionActive = false;
+				_joinListMode = NativeJoinListMode.None;
+				ClearJoinListButtons();
+				_hiddenMainButtons.Clear();
+				CancelLanDiscovery();
 
 				Button continueBtn = AccessTools.Field(typeof(MainMenu), "_continueButton")?.GetValue(__instance) as Button;
 				Button newGameBtn = AccessTools.Field(typeof(MainMenu), "_newGameButton")?.GetValue(__instance) as Button;
-				List<Button> mainButtons = AccessTools.Field(typeof(MainMenu), "_mainButtons")?.GetValue(__instance) as List<Button>;
+				_mainButtons = AccessTools.Field(typeof(MainMenu), "_mainButtons")?.GetValue(__instance) as List<Button>;
 
 				Button templateBtn = (newGameBtn != null && newGameBtn.gameObject.activeInHierarchy) ? newGameBtn : continueBtn;
 				if (templateBtn == null) return;
 
-				Transform parent = templateBtn.transform.parent;
+				_templateBtn = templateBtn;
+				_menuParent = templateBtn.transform.parent;
 
-				// Calculate exact dimensions and positioning
 				RectTransform contRt = continueBtn != null ? continueBtn.GetComponent<RectTransform>() : null;
 				RectTransform newRt = newGameBtn != null ? newGameBtn.GetComponent<RectTransform>() : null;
 				RectTransform templRt = templateBtn.GetComponent<RectTransform>();
@@ -90,39 +118,30 @@ namespace DiveOrDieCoop.Patches
 					topY = Mathf.Max(contRt.anchoredPosition.y, newRt.anchoredPosition.y);
 				}
 
+				_stepY = stepY;
 				float fullWidth = templRt.rect.width > 0 ? templRt.rect.width : 280f;
 				float btnHeight = templRt.rect.height > 0 ? templRt.rect.height : 45f;
 				float spacing = 8f;
 				float halfWidth = (fullWidth - spacing) * 0.5f;
 
-				// Sizing configurations
 				_fullSize = new Vector2(fullWidth, btnHeight);
 				_halfSize = new Vector2(halfWidth, btnHeight);
 
-				// Horizontal positions on the exact same row (directly above Continue)
 				_centerPos = new Vector2(posX, topY + stepY);
 				_leftPos = new Vector2(posX - (halfWidth * 0.5f + spacing * 0.5f), topY + stepY);
 				_rightPos = new Vector2(posX + (halfWidth * 0.5f + spacing * 0.5f), topY + stepY);
 
-				// Reset coop state if native singleplayer buttons are clicked
 				if (continueBtn != null) continueBtn.onClick.AddListener(ResetToDefaultMenu);
 				if (newGameBtn != null) newGameBtn.onClick.AddListener(ResetToDefaultMenu);
 
-				// -------------------------------------------------------------
-				// Clone native buttons
-				// -------------------------------------------------------------
 				if (_btn1 != null) UnityEngine.Object.Destroy(_btn1.gameObject);
 				if (_btn2 != null) UnityEngine.Object.Destroy(_btn2.gameObject);
 
-				_btn1 = CloneMenuButton(templateBtn, parent, "CoopMenuBtn1");
-				_btn2 = CloneMenuButton(templateBtn, parent, "CoopMenuBtn2");
+				_btn1 = CloneMenuButton(templateBtn, _menuParent, "CoopMenuBtn1");
+				_btn2 = CloneMenuButton(templateBtn, _menuParent, "CoopMenuBtn2");
 
 				CopyRectTransform(templRt, _btn1.GetComponent<RectTransform>());
 				CopyRectTransform(templRt, _btn2.GetComponent<RectTransform>());
-
-				// -------------------------------------------------------------
-				// Button Actions
-				// -------------------------------------------------------------
 
 				_btn1.onClick = new Button.ButtonClickedEvent();
 				_btn1.onClick.AddListener(() =>
@@ -131,22 +150,28 @@ namespace DiveOrDieCoop.Patches
 
 					switch (_currentState)
 					{
-						case CoopMenuState.Root: // Clicked [ CO-OP ] -> Split into [ HOST ] [ JOIN ]
+						case CoopMenuState.Root: // [ CO-OP ] -> [ HOST ] [ JOIN ]
 							SetMenuState(CoopMenuState.HostOrJoin);
 							SelectButton(_btn1);
 							break;
 
-						case CoopMenuState.HostOrJoin: // Clicked [ HOST ] -> Split into [ STEAM ] [ LAN ]
-							SetMenuState(CoopMenuState.SteamOrLan);
+						case CoopMenuState.HostOrJoin: // [ HOST ] -> [ STEAM ] [ LAN ]
+							SetMenuState(CoopMenuState.HostSteamOrLan);
 							SelectButton(_btn1);
 							break;
 
-						case CoopMenuState.SteamOrLan: // Clicked [ STEAM ] -> Select Slot & Host Steam
+						case CoopMenuState.HostSteamOrLan: // [ STEAM ] (Host) -> Slot Picker
 							IsHostCoopMode = true;
 							CurrentHostMode = HostModeType.Steam;
 							_slotSelectionActive = true;
 							__instance.SetSlotMode(true);
 							__instance.OpenSlotGroup();
+							break;
+
+						case CoopMenuState.JoinSteamOrLan: // [ STEAM ] (Join) -> Native Steam Join Buttons
+							IsHostCoopMode = false;
+							CurrentHostMode = HostModeType.None;
+							OpenNativeJoinList(NativeJoinListMode.Steam);
 							break;
 					}
 				});
@@ -158,30 +183,35 @@ namespace DiveOrDieCoop.Patches
 
 					switch (_currentState)
 					{
-						case CoopMenuState.HostOrJoin: // Clicked [ JOIN ] -> Open lobby browser overlay
+						case CoopMenuState.HostOrJoin: // [ JOIN ] -> [ STEAM ] [ LAN ]
 							IsHostCoopMode = false;
 							CurrentHostMode = HostModeType.None;
-							ResetToDefaultMenu();
-							CoopDebugOverlay.Instance?.OpenToSteamTab();
+							SetMenuState(CoopMenuState.JoinSteamOrLan);
+							SelectButton(_btn1);
 							break;
 
-						case CoopMenuState.SteamOrLan: // Clicked [ LAN ] -> Select Slot & Host LAN
+						case CoopMenuState.HostSteamOrLan: // [ LAN ] (Host) -> Slot Picker
 							IsHostCoopMode = true;
 							CurrentHostMode = HostModeType.Lan;
 							_slotSelectionActive = true;
 							__instance.SetSlotMode(true);
 							__instance.OpenSlotGroup();
 							break;
+
+						case CoopMenuState.JoinSteamOrLan: // [ LAN ] (Join) -> Native LAN Join Buttons
+							IsHostCoopMode = false;
+							CurrentHostMode = HostModeType.None;
+							OpenNativeJoinList(NativeJoinListMode.Lan);
+							break;
 					}
 				});
 
-				if (mainButtons != null)
+				if (_mainButtons != null)
 				{
-					mainButtons.Add(_btn1);
-					mainButtons.Add(_btn2);
+					_mainButtons.Add(_btn1);
+					_mainButtons.Add(_btn2);
 				}
 
-				// Attach Click-Outside Watcher to automatically collapse on click outside
 				if (__instance.gameObject.GetComponent<MainMenuClickOutsideWatcher>() == null)
 				{
 					__instance.gameObject.AddComponent<MainMenuClickOutsideWatcher>();
@@ -195,12 +225,399 @@ namespace DiveOrDieCoop.Patches
 			}
 		}
 
+		private static void OpenNativeJoinList(NativeJoinListMode mode)
+		{
+			_joinListMode = mode;
+			_lastNetState = NetworkManager.Instance != null ? NetworkManager.Instance.State : ConnectionState.Disconnected;
+			_lastSteamStatus = string.Empty;
+
+			HideNativeMainButtons();
+			if (_btn1 != null) _btn1.gameObject.SetActive(false);
+			if (_btn2 != null) _btn2.gameObject.SetActive(false);
+
+			if (mode == NativeJoinListMode.Steam)
+			{
+#if STEAMWORKS_NET
+				if (SteamRuntime.IsInitialized && SteamLobbyManager.Instance != null)
+				{
+					SteamLobbyManager.Instance.RefreshLobbies();
+					_wasSteamRefreshing = SteamLobbyManager.Instance.IsRefreshing;
+				}
+#endif
+				RebuildJoinListButtons();
+			}
+			else
+			{
+				StartLanDiscovery();
+				RebuildJoinListButtons();
+			}
+		}
+
+		internal static void CloseNativeJoinList(bool cancelConnect = true)
+		{
+			if (_joinListMode == NativeJoinListMode.None)
+				return;
+
+			_joinListMode = NativeJoinListMode.None;
+			CancelLanDiscovery();
+			ClearJoinListButtons();
+			RestoreNativeMainButtons();
+
+			if (cancelConnect)
+			{
+				NetworkManager net = NetworkManager.Instance;
+				if (net != null && !net.IsHost && (net.State == ConnectionState.Connecting || net.IsReconnecting))
+					net.Disconnect();
+			}
+
+			_suppressClickCheck = true;
+			SetMenuState(CoopMenuState.JoinSteamOrLan);
+			SelectButton(_btn1);
+		}
+
+		internal static void TickNativeJoinList()
+		{
+			if (_joinListMode == NativeJoinListMode.None)
+				return;
+
+			if (WasEscapePressed())
+			{
+				CloseNativeJoinList();
+				return;
+			}
+
+			bool dirty = false;
+
+			NetworkManager net = NetworkManager.Instance;
+			ConnectionState curState = net != null ? net.State : ConnectionState.Disconnected;
+			if (curState != _lastNetState)
+			{
+				_lastNetState = curState;
+				dirty = true;
+			}
+
+			if (_joinListMode == NativeJoinListMode.Steam)
+			{
+#if STEAMWORKS_NET
+				SteamLobbyManager lobbyMgr = SteamLobbyManager.Instance;
+				if (lobbyMgr != null)
+				{
+					string st = lobbyMgr.Status ?? string.Empty;
+					if (st != _lastSteamStatus)
+					{
+						_lastSteamStatus = st;
+						dirty = true;
+					}
+
+					if (_wasSteamRefreshing != lobbyMgr.IsRefreshing)
+					{
+						_wasSteamRefreshing = lobbyMgr.IsRefreshing;
+						dirty = true;
+					}
+				}
+#endif
+			}
+			else
+			{
+				if (_lanListDirty || _wasLanDiscovering != _isLanDiscovering)
+				{
+					_lanListDirty = false;
+					_wasLanDiscovering = _isLanDiscovering;
+					dirty = true;
+				}
+			}
+
+			if (dirty)
+				RebuildJoinListButtons();
+		}
+
+		private static void RebuildJoinListButtons()
+		{
+			ClearJoinListButtons();
+			if (_templateBtn == null || _menuParent == null)
+				return;
+
+			NetworkManager net = NetworkManager.Instance;
+			bool idle = net != null && net.State == ConnectionState.Disconnected && !net.IsReconnecting;
+			int row = 0;
+
+			if (_joinListMode == NativeJoinListMode.Steam)
+			{
+#if STEAMWORKS_NET
+				bool steamReady = SteamRuntime.IsInitialized;
+				SteamLobbyManager lobbyMgr = SteamLobbyManager.Instance;
+				bool refreshing = lobbyMgr != null && lobbyMgr.IsRefreshing;
+
+				AddJoinRowButton(
+					ref row,
+					refreshing ? "SEARCHING..." : "REFRESH LOBBIES",
+					idle && steamReady && !refreshing,
+					() =>
+					{
+						_suppressClickCheck = true;
+						SteamLobbyManager.Instance?.RefreshLobbies();
+						_wasSteamRefreshing = SteamLobbyManager.Instance != null && SteamLobbyManager.Instance.IsRefreshing;
+						RebuildJoinListButtons();
+					});
+
+				if (!idle)
+				{
+					AddJoinRowButton(ref row, "CONNECTING...", false, null);
+				}
+				else if (!steamReady)
+				{
+					AddJoinRowButton(ref row, "STEAM OFFLINE", false, null);
+				}
+				else if (lobbyMgr == null || lobbyMgr.Lobbies.Count == 0)
+				{
+					if (!refreshing)
+						AddJoinRowButton(ref row, "NO LOBBIES FOUND", false, null);
+				}
+				else
+				{
+					List<SteamLobbyManager.LobbyEntry> sorted = lobbyMgr.Lobbies
+						.OrderByDescending(x => x.Players < x.MaxPlayers)
+						.ThenByDescending(x => x.Players)
+						.ThenBy(x => x.Name)
+						.Take(4)
+						.ToList();
+
+					foreach (SteamLobbyManager.LobbyEntry lobby in sorted)
+					{
+						bool full = lobby.Players >= lobby.MaxPlayers;
+						CSteamID lobbyId = lobby.LobbyId;
+						string label = $"{lobby.Name} ({lobby.Players}/{lobby.MaxPlayers})";
+						AddJoinRowButton(
+							ref row,
+							label,
+							idle && !full,
+							() =>
+							{
+								_suppressClickCheck = true;
+								SteamLobbyManager.Instance?.JoinLobby(lobbyId);
+							});
+					}
+				}
+
+				if (steamReady)
+				{
+					AddJoinRowButton(
+						ref row,
+						"STEAM FRIENDS",
+						true,
+						() =>
+						{
+							_suppressClickCheck = true;
+							SteamFriends.ActivateGameOverlay("Friends");
+						});
+				}
+#else
+				AddJoinRowButton(ref row, "STEAM UNAVAILABLE", false, null);
+#endif
+			}
+			else if (_joinListMode == NativeJoinListMode.Lan)
+			{
+				AddJoinRowButton(
+					ref row,
+					_isLanDiscovering ? "SEARCHING LAN..." : "SEARCH LAN",
+					idle && !_isLanDiscovering,
+					() =>
+					{
+						_suppressClickCheck = true;
+						StartLanDiscovery();
+						RebuildJoinListButtons();
+					});
+
+				if (!idle)
+				{
+					AddJoinRowButton(ref row, "CONNECTING...", false, null);
+				}
+				else
+				{
+					List<DiscoveredHost> hosts;
+					lock (_lanLock)
+						hosts = new List<DiscoveredHost>(_discoveredLanHosts);
+
+					if (hosts.Count == 0)
+					{
+						if (!_isLanDiscovering)
+							AddJoinRowButton(ref row, "NO LAN HOSTS FOUND", false, null);
+					}
+					else
+					{
+						int maxShow = Mathf.Min(hosts.Count, 5);
+						for (int i = 0; i < maxShow; i++)
+						{
+							DiscoveredHost host = hosts[i];
+							bool full = host.CurrentPlayers >= host.MaxPlayers;
+							string addr = host.Address;
+							int port = host.TcpPort;
+							string hostName = string.IsNullOrEmpty(host.HostPlayerName) ? addr : host.HostPlayerName;
+							string label = $"{hostName} ({host.CurrentPlayers}/{host.MaxPlayers})";
+
+							AddJoinRowButton(
+								ref row,
+								label,
+								idle && !full,
+								() =>
+								{
+									_suppressClickCheck = true;
+									NetworkManager.Instance?.ConnectLan(addr, port);
+								});
+						}
+					}
+				}
+			}
+
+			Button backBtn = AddJoinRowButton(
+				ref row,
+				idle ? "BACK" : "CANCEL",
+				true,
+				() =>
+				{
+					_suppressClickCheck = true;
+					CloseNativeJoinList();
+				});
+
+			SelectButton(backBtn);
+		}
+
+		private static Button AddJoinRowButton(ref int rowIndex, string label, bool interactable, Action onClick)
+		{
+			Button btn = CloneMenuButton(_templateBtn, _menuParent, $"CoopJoinBtn_{rowIndex}");
+			RectTransform rt = btn.GetComponent<RectTransform>();
+			CopyRectTransform(_templateBtn.GetComponent<RectTransform>(), rt);
+			rt.sizeDelta = _fullSize;
+			rt.anchoredPosition = new Vector2(_centerPos.x, _centerPos.y - rowIndex * _stepY);
+			btn.transform.SetAsLastSibling();
+			btn.interactable = interactable;
+
+			TextMeshProUGUI tmp = btn.GetComponentInChildren<TextMeshProUGUI>(true);
+			if (tmp != null)
+			{
+				tmp.text = label;
+				tmp.enableAutoSizing = true;
+				tmp.fontSizeMin = 12f;
+				tmp.fontSizeMax = tmp.fontSize > 0 ? tmp.fontSize : 24f;
+				tmp.overflowMode = TextOverflowModes.Ellipsis;
+				tmp.gameObject.SetActive(true);
+			}
+
+			btn.onClick = new Button.ButtonClickedEvent();
+			if (onClick != null)
+				btn.onClick.AddListener(() => onClick());
+
+			_joinListButtons.Add(btn);
+			rowIndex++;
+			return btn;
+		}
+
+		private static void ClearJoinListButtons()
+		{
+			for (int i = 0; i < _joinListButtons.Count; i++)
+			{
+				if (_joinListButtons[i] != null)
+					UnityEngine.Object.Destroy(_joinListButtons[i].gameObject);
+			}
+			_joinListButtons.Clear();
+		}
+
+		private static void HideNativeMainButtons()
+		{
+			_hiddenMainButtons.Clear();
+			if (_mainButtons == null)
+				return;
+
+			for (int i = 0; i < _mainButtons.Count; i++)
+			{
+				Button b = _mainButtons[i];
+				if (b == null || b == _btn1 || b == _btn2)
+					continue;
+
+				if (b.gameObject.activeSelf)
+				{
+					_hiddenMainButtons.Add(b);
+					b.gameObject.SetActive(false);
+				}
+			}
+		}
+
+		private static void RestoreNativeMainButtons()
+		{
+			for (int i = 0; i < _hiddenMainButtons.Count; i++)
+			{
+				if (_hiddenMainButtons[i] != null)
+					_hiddenMainButtons[i].gameObject.SetActive(true);
+			}
+			_hiddenMainButtons.Clear();
+		}
+
+		private static void StartLanDiscovery()
+		{
+			CancelLanDiscovery();
+
+			int discoveryPort = NetworkManager.Instance != null
+				? NetworkManager.Instance.DiscoveryPort
+				: LanHostDiscovery.DefaultDiscoveryPort;
+
+			lock (_lanLock)
+				_discoveredLanHosts.Clear();
+
+			_lanCts = new CancellationTokenSource();
+			CancellationToken token = _lanCts.Token;
+			_isLanDiscovering = true;
+			_wasLanDiscovering = true;
+			_lanListDirty = true;
+
+			Thread thread = new Thread(() =>
+			{
+				try
+				{
+					using (LanHostDiscovery discovery = new LanHostDiscovery())
+					{
+						discovery.HostFound += host =>
+						{
+							lock (_lanLock)
+							{
+								_discoveredLanHosts.RemoveAll(h => h.Address == host.Address && h.TcpPort == host.TcpPort);
+								_discoveredLanHosts.Add(host);
+								_lanListDirty = true;
+							}
+						};
+
+						discovery.DiscoverHosts(discoveryPort, TimeSpan.FromSeconds(2.5), token);
+					}
+				}
+				catch { }
+				finally
+				{
+					_isLanDiscovering = false;
+					_lanListDirty = true;
+				}
+			})
+			{
+				IsBackground = true,
+				Name = "DiveOrDieCoop-NativeLanDiscovery"
+			};
+
+			thread.Start();
+		}
+
+		internal static void CancelLanDiscovery()
+		{
+			if (_lanCts != null)
+			{
+				try { _lanCts.Cancel(); } catch { }
+				try { _lanCts.Dispose(); } catch { }
+				_lanCts = null;
+			}
+			_isLanDiscovering = false;
+		}
+
 		[HarmonyPatch("ChooseSlot")]
 		[HarmonyPrefix]
 		private static void ChooseSlot_Prefix(MainMenu __instance, int slotNumber)
 		{
-			// A slot was actually chosen — the watcher-suspension window is over
-			// regardless of which branch below fires.
 			_slotSelectionActive = false;
 
 			if (IsHostCoopMode && NetworkManager.Instance != null)
@@ -220,10 +637,6 @@ namespace DiveOrDieCoop.Patches
 			}
 		}
 
-		// If the player opened the slot picker for a coop host/join and then backs out
-		// via Cancel (MainMenu.CloseSlotGroup) WITHOUT choosing a slot, ChooseSlot_Prefix
-		// never runs, so _slotSelectionActive/IsHostCoopMode would otherwise stay stuck.
-		// Reset fully in that case so the coop button row goes back to [ CO-OP ].
 		[HarmonyPatch("CloseSlotGroup")]
 		[HarmonyPostfix]
 		private static void CloseSlotGroup_Postfix()
@@ -241,7 +654,6 @@ namespace DiveOrDieCoop.Patches
 			btn.name = name;
 			btn.gameObject.SetActive(true);
 
-			// Remove localization scripts so game doesn't overwrite custom labels
 			foreach (var mb in btn.GetComponentsInChildren<MonoBehaviour>(true))
 			{
 				if (mb != null && mb.GetType().Name.IndexOf("Loc", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -304,7 +716,8 @@ namespace DiveOrDieCoop.Patches
 					}
 					break;
 
-				case CoopMenuState.SteamOrLan:
+				case CoopMenuState.HostSteamOrLan:
+				case CoopMenuState.JoinSteamOrLan:
 					if (_btn1 != null)
 					{
 						_btn1.gameObject.SetActive(true);
@@ -343,6 +756,15 @@ namespace DiveOrDieCoop.Patches
 			IsHostCoopMode = false;
 			CurrentHostMode = HostModeType.None;
 			_slotSelectionActive = false;
+
+			if (_joinListMode != NativeJoinListMode.None)
+			{
+				_joinListMode = NativeJoinListMode.None;
+				CancelLanDiscovery();
+				ClearJoinListButtons();
+				RestoreNativeMainButtons();
+			}
+
 			SetMenuState(CoopMenuState.Root);
 		}
 
@@ -354,9 +776,14 @@ namespace DiveOrDieCoop.Patches
 			}
 		}
 
-		// -------------------------------------------------------------
-		// Outside-click detection (watcher-facing API)
-		// -------------------------------------------------------------
+		private static bool WasEscapePressed()
+		{
+			if (Keyboard.current != null)
+				return Keyboard.current.escapeKey.wasPressedThisFrame;
+
+			try { return Input.GetKeyDown(KeyCode.Escape); }
+			catch { return false; }
+		}
 
 		internal static bool ConsumeSuppressFlag()
 		{
@@ -368,18 +795,8 @@ namespace DiveOrDieCoop.Patches
 			return false;
 		}
 
-		/// <summary>
-		/// True while the save-slot picker is open for a coop host/join flow. The
-		/// outside-click watcher must do nothing at all during this window — see
-		/// the field comment on _slotSelectionActive for why.
-		/// </summary>
-		internal static bool IsWatcherSuspended() => _slotSelectionActive;
+		internal static bool IsWatcherSuspended() => _slotSelectionActive || _joinListMode != NativeJoinListMode.None;
 
-		/// <summary>
-		/// Uses the actual EventSystem raycast (respects whatever camera/render mode
-		/// the canvas uses) instead of manual RectTransformUtility math with a
-		/// hardcoded null camera, which silently fails on non-Overlay canvases.
-		/// </summary>
 		internal static bool IsClickingCoopButtons(Vector2 screenPos)
 		{
 			if (_currentState == CoopMenuState.Root) return true;
@@ -423,27 +840,24 @@ namespace DiveOrDieCoop.Patches
 	}
 
 	/// <summary>
-	/// Monitors mouse clicks and keyboard/gamepad navigation to reset the CO-OP buttons back to [CO-OP] if deselected.
+	/// Monitors mouse clicks, navigation, and active native join button polling on the Main Menu.
 	/// </summary>
 	public sealed class MainMenuClickOutsideWatcher : MonoBehaviour
 	{
 		private void Update()
 		{
-			// Slot picker is open for a coop host/join — don't touch coop state at all
-			// until ChooseSlot (or a cancel back out of it) resolves it.
+			MainMenuCoopPatch.TickNativeJoinList();
+
 			if (MainMenuCoopPatch.IsWatcherSuspended())
 			{
 				return;
 			}
 
-			// A coop button's own onClick already handled this exact click — don't
-			// re-evaluate it against (possibly already-resized) button bounds.
 			if (MainMenuCoopPatch.ConsumeSuppressFlag())
 			{
 				return;
 			}
 
-			// Reset if clicked with mouse outside the CO-OP buttons
 			if (Input.GetMouseButtonDown(0))
 			{
 				if (!MainMenuCoopPatch.IsClickingCoopButtons(Input.mousePosition))
@@ -452,11 +866,15 @@ namespace DiveOrDieCoop.Patches
 				}
 			}
 
-			// Reset if navigated away with keyboard or gamepad
 			if (!MainMenuCoopPatch.IsCoopButtonSelected())
 			{
 				MainMenuCoopPatch.ResetToDefaultMenu();
 			}
+		}
+
+		private void OnDestroy()
+		{
+			MainMenuCoopPatch.CancelLanDiscovery();
 		}
 	}
 }

@@ -103,6 +103,45 @@ namespace DiveOrDieCoop.Diving
 			return null;
 		}
 
+		private static readonly System.Reflection.FieldInfo FogLastRevealPosField =
+			HarmonyLib.AccessTools.Field(typeof(FogRevealController), "lastRevealPosition");
+		private readonly Dictionary<int, Vector2> _remoteLastFogRevealPos = new Dictionary<int, Vector2>();
+
+		private void RevealRemoteDiversOnHostFog()
+		{
+			if (this._subscribedNetworkManager == null || !this._subscribedNetworkManager.IsHost || this._remoteDivers.Count == 0)
+				return;
+
+			PlayerController localPlayer = Singleton<PlayerController>.HasInstance() ? Singleton<PlayerController>.Instance : null;
+			FogRevealController fog = localPlayer != null ? localPlayer.GetComponentInChildren<FogRevealController>(true) : null;
+			if (fog == null || fog.fogMask == null || fog.brushMaterial == null)
+				return;
+
+			Vector2 savedLastPos = FogLastRevealPosField != null
+				? (Vector2)FogLastRevealPosField.GetValue(fog)
+				: Vector2.positiveInfinity;
+
+			foreach (var kvp in this._remoteDivers)
+			{
+				if (kvp.Value == null) continue;
+				RemoteDiverController remote = kvp.Value.GetComponent<RemoteDiverController>();
+				if (remote == null || !remote.IsAlive) continue;
+
+				Vector2 pos = remote.transform.position;
+				if (this._remoteLastFogRevealPos.TryGetValue(kvp.Key, out Vector2 prev) &&
+					(pos - prev).sqrMagnitude < 0.25f)
+				{
+					continue;
+				}
+
+				this._remoteLastFogRevealPos[kvp.Key] = pos;
+				FogLastRevealPosField?.SetValue(fog, Vector2.positiveInfinity);
+				fog.RevealAtPosition(pos);
+			}
+
+			FogLastRevealPosField?.SetValue(fog, savedLastPos);
+		}
+
 		private void Update()
 		{
 			if (NetworkManager.Instance != null && !ReferenceEquals(NetworkManager.Instance, this._subscribedNetworkManager))
@@ -111,13 +150,17 @@ namespace DiveOrDieCoop.Diving
 			if (this._currentOrchestrator == null || !this._localDiverReady || this._subscribedNetworkManager == null)
 				return;
 
-			this._sendTimer += Time.deltaTime;
+			this.RevealRemoteDiversOnHostFog();
+
+			this._sendTimer += Time.unscaledDeltaTime;
 
 			if (this._sendTimer < SendIntervalSeconds)
 				return;
 
-			this._sendTimer = 0f;
-			this.SendLocalSnapshot();
+			this._sendTimer = this._sendTimer > SendIntervalSeconds * 2f
+				? 0f
+				: this._sendTimer - SendIntervalSeconds;
+			this.SendLocalSnapshot(reliable: false);
 		}
 
 		public void SendImmediateLocalSnapshot()
@@ -125,7 +168,7 @@ namespace DiveOrDieCoop.Diving
 			if (!this._localDiverReady || this._subscribedNetworkManager == null)
 				return;
 
-			this.SendLocalSnapshot();
+			this.SendLocalSnapshot(reliable: true);
 		}
 
 		private void SubscribeToNetworkManager(NetworkManager manager)
@@ -143,7 +186,7 @@ namespace DiveOrDieCoop.Diving
 
 		private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
 		{
-			DivingOrchestrator orchestrator = FindObjectOfType<DivingOrchestrator>();
+			DivingOrchestrator orchestrator = FindAnyObjectByType<DivingOrchestrator>();
 
 			if (orchestrator != null)
 			{
@@ -180,6 +223,7 @@ namespace DiveOrDieCoop.Diving
 		{
 			this._localDiverReady = false;
 			this._localDeathAnimation = string.Empty;
+			this._remoteLastFogRevealPos.Clear();
 
 			foreach (GameObject remote in this._remoteDivers.Values)
 			{
@@ -190,7 +234,7 @@ namespace DiveOrDieCoop.Diving
 			this._remoteDivers.Clear();
 		}
 
-		private void SendLocalSnapshot()
+		private void SendLocalSnapshot(bool reliable = false)
 		{
 			PlayerController player = Singleton<PlayerController>.Instance;
 
@@ -198,7 +242,7 @@ namespace DiveOrDieCoop.Diving
 				return;
 
 			Vector2 position = player.RigidBody.position;
-			Vector2 velocity = player.RigidBody.velocity;
+			Vector2 velocity = player.RigidBody.linearVelocity;
 
 			DiverSnapshotMessage snapshot = new DiverSnapshotMessage
 			{
@@ -219,11 +263,12 @@ namespace DiveOrDieCoop.Diving
 			};
 
 			NetMessage message = snapshot.ToNetMessage();
+			bool sendReliable = reliable || snapshot.IsDead;
 
 			if (this._subscribedNetworkManager.IsHost)
-				this._subscribedNetworkManager.Broadcast(message);
+				this._subscribedNetworkManager.Broadcast(message, -1, sendReliable);
 			else
-				this._subscribedNetworkManager.SendToHost(message);
+				this._subscribedNetworkManager.SendToHost(message, sendReliable);
 		}
 
 		private void OnMessageReceived(int peerId, NetMessage message)
@@ -243,7 +288,7 @@ namespace DiveOrDieCoop.Diving
 				this.GetOrCreateRemoteDiver(snapshot.SourcePeerId).ApplySnapshot(snapshot);
 
 				NetMessage relay = snapshot.ToNetMessage();
-				this._subscribedNetworkManager.Broadcast(relay, snapshot.SourcePeerId);
+				this._subscribedNetworkManager.Broadcast(relay, snapshot.SourcePeerId, snapshot.IsDead);
 			}
 			else
 			{
@@ -297,6 +342,18 @@ namespace DiveOrDieCoop.Diving
 
 				string typeName = mb.GetType().Name;
 
+				if (mb is PlayerVisionLightCollisionRaycaster visionRaycaster)
+				{
+					visionRaycaster.playerTransform = clone.transform;
+					visionRaycaster.enabled = false;
+					foreach (Behaviour b in visionRaycaster.GetComponents<Behaviour>())
+					{
+						if (b != null && b.GetType().Name == "Light2D")
+							b.enabled = false;
+					}
+					continue;
+				}
+
 				if (typeName.StartsWith("Player") ||
 					typeName.StartsWith("DiverIntro") ||
 					typeName.Contains("Camera") ||
@@ -312,14 +369,24 @@ namespace DiveOrDieCoop.Diving
 			foreach (UsableItem_UnderwaterScooter scooter in clone.GetComponentsInChildren<UsableItem_UnderwaterScooter>(true))
 				DestroyImmediate(scooter);
 
+			// Strip FogRevealController so RemoteDiver.Start() never calls InitializeFog()/LoadFog()
+			// on the shared fogMask RenderTexture and wipes explored map data.
+			foreach (FogRevealController fog in clone.GetComponentsInChildren<FogRevealController>(true))
+				DestroyImmediate(fog);
+
 			Rigidbody2D rb = clone.GetComponent<Rigidbody2D>() ?? clone.AddComponent<Rigidbody2D>();
 			rb.bodyType = RigidbodyType2D.Kinematic;
+			rb.interpolation = RigidbodyInterpolation2D.None;
 			rb.simulated = true;
 
 			clone.SetActive(true);
 
 			RemoteDiverController remote = clone.AddComponent<RemoteDiverController>();
 			remote.Initialize(peerId);
+			remote.ConfigureHostCombatProxy(
+				this._subscribedNetworkManager != null && this._subscribedNetworkManager.IsHost,
+				template);
+			Patches.SyncFlashlightPatch.ApplyCachedFlashlightState(peerId);
 
 			if (DiveTransitionManager.Instance != null &&
 				DiveTransitionManager.Instance.PeerSurvivorClaims.TryGetValue(peerId, out string claimPayload))

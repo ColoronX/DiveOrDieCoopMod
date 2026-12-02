@@ -62,6 +62,10 @@ namespace DiveOrDieCoop.Patches
 						}
 					}
 				}
+
+				foreach (int peerId in net.ConnectedPeers.Keys)
+					HubSyncManager.Instance?.SendFullStateTo(peerId);
+				HubSyncManager.Instance?.ForceSendSync();
 			}
 		}
 
@@ -97,6 +101,9 @@ namespace DiveOrDieCoop.Patches
 				var menuManager = AccessTools.Field(typeof(HubOrchestrator), "_menuManager")?.GetValue(__instance);
 				menuManager?.GetType().GetMethod("ToggleMenuButtonSelectables")?.Invoke(menuManager, new object[] { false, false });
 				
+				if (Singleton<GameState>.Instance?.ProgressionState != null)
+					Singleton<GameState>.Instance.ProgressionState.skippedDay = false;
+
 				EventSystem.current.SetSelectedGameObject(null);
 				Singleton<SkipDay>.Instance.HideSkipDay();
 				
@@ -104,6 +111,29 @@ namespace DiveOrDieCoop.Patches
 				return false;
 			}
 			return true;
+		}
+
+		[HarmonyPatch(typeof(HubOrchestrator), "SkipDayPreProcessor")]
+		[HarmonyPostfix]
+		private static void SkipDayPreProcessor_Postfix()
+		{
+			NetworkManager net = NetworkManager.Instance;
+			if (net != null && net.IsConnected && net.IsHost)
+			{
+				foreach (int peerId in net.ConnectedPeers.Keys)
+					HubSyncManager.Instance?.SendFullStateTo(peerId);
+				HubSyncManager.Instance?.ForceSendSync();
+			}
+		}
+
+		[HarmonyPatch(typeof(HubOrchestrator), "AfterDivePostProcessor")]
+		[HarmonyPatch(typeof(GameEventManager), nameof(GameEventManager.PassDay))]
+		[HarmonyPostfix]
+		private static void HostDayAdvanced_Postfix()
+		{
+			NetworkManager net = NetworkManager.Instance;
+			if (net != null && net.IsConnected && net.IsHost)
+				HubSyncManager.Instance?.ForceSendSync();
 		}
 	}
 }

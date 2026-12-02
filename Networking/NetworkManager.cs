@@ -55,6 +55,8 @@ namespace DiveOrDieCoop.Networking
 		private bool _loggedFirstUpdate;
 		private bool _userInitiatedDisconnect;
 		private bool _isKickingToMenu;
+		private volatile bool _hostInDive;
+		private volatile bool _hostInMenu = true;
 		private readonly ConcurrentQueue<Action> _inbox = new ConcurrentQueue<Action>();
 		private readonly Dictionary<int, PeerInfo> _connectedPeers = new Dictionary<int, PeerInfo>();
 
@@ -68,11 +70,63 @@ namespace DiveOrDieCoop.Networking
 			SceneManager.sceneLoaded += this.OnSceneLoaded;
 		}
 
+		private static bool IsMainMenuScene(string sceneName)
+		{
+			return sceneName == "MainMenu" || sceneName == "_MainMenu";
+		}
+
 		private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
 		{
-			if (scene.name != "_MainMenu") return;
-			this.IsMultiplayerActive = false;
+			if (mode == LoadSceneMode.Single)
+			{
+				this._hostInDive = scene.name == "_Diving";
+				this._hostInMenu = IsMainMenuScene(scene.name);
+			}
+
+			if (mode != LoadSceneMode.Single || !IsMainMenuScene(scene.name))
+				return;
+
 			this._isKickingToMenu = false;
+
+			if (this._transport != null || this.IsMultiplayerActive || this.IsReconnecting)
+			{
+				bool wasSteam = this.TransportKind == NetworkTransportKind.Steam;
+				this.SendGracefulDisconnectNotice();
+				this.StopCurrentSession(true, wasSteam);
+			}
+
+			this._lastConnectAddress = null;
+			this._lastConnectPort = 0;
+			this.IsMultiplayerActive = false;
+		}
+
+		private string GetHostBusyReason()
+		{
+			if (this._hostInDive)
+				return "Host is currently in a dive. Please join once back at the Hub.";
+			if (this._hostInMenu)
+				return "Host is still loading into the Hub. Please try again in a moment.";
+			return null;
+		}
+
+		private void SendGracefulDisconnectNotice()
+		{
+			if (this._transport == null)
+				return;
+
+			try
+			{
+				NetMessage bye = new NetMessage(MessageType.Disconnect, Array.Empty<byte>());
+				if (this.IsHost && this.State == ConnectionState.Hosting)
+				{
+					this.Broadcast(bye, -1, reliable: true);
+				}
+				else if (!this.IsHost && this.State == ConnectionState.Connected)
+				{
+					this._transport.SendToHost(bye, reliable: true);
+				}
+			}
+			catch { }
 		}
 
 		public void HostLan()
@@ -95,7 +149,8 @@ namespace DiveOrDieCoop.Networking
 				Port = this.Port,
 				MaxPlayers = this.MaxPlayers,
 				LocalPlayerId = this.LocalPlayerId,
-				LocalPlayerName = this.LocalPlayerName
+				LocalPlayerName = this.LocalPlayerName,
+				BusyReasonProvider = this.GetHostBusyReason
 			});
 
 			this.RaiseStatus($"Hosting on port {this.Port} (max {this.MaxPlayers} players).");
@@ -140,7 +195,8 @@ namespace DiveOrDieCoop.Networking
 				Port = 0,
 				MaxPlayers = this.MaxPlayers,
 				LocalPlayerId = this.LocalPlayerId,
-				LocalPlayerName = this.LocalPlayerName
+				LocalPlayerName = this.LocalPlayerName,
+				BusyReasonProvider = this.GetHostBusyReason
 			});
 
 			SteamLobbyManager.Instance?.CreateHostLobby(this.MaxPlayers, this.LocalPlayerName);
@@ -213,11 +269,7 @@ namespace DiveOrDieCoop.Networking
 			bool wasActive = this.IsMultiplayerActive;
 			bool wasSteam = this.TransportKind == NetworkTransportKind.Steam;
 
-			if (!this.IsHost && this._transport != null && this.State == ConnectionState.Connected)
-			{
-				try { this._transport.SendToHost(new NetMessage(MessageType.Disconnect, Array.Empty<byte>())); } catch { }
-			}
-
+			this.SendGracefulDisconnectNotice();
 			this.StopCurrentSession(true, wasSteam);
 
 			if (wasActive && (scene == "_Hub" || scene == "_Diving"))
@@ -273,16 +325,16 @@ namespace DiveOrDieCoop.Networking
 			this.RaiseStatus($"Reconnecting to {this._lastConnectAddress} (attempt {this.ReconnectAttempt}/{MaxReconnectAttempts})...");
 		}
 
-		public void SendToHost(NetMessage message) => this._transport?.SendToHost(message);
-		public void SendToPeer(int peerId, NetMessage message) => this._transport?.Send(peerId, message);
+		public void SendToHost(NetMessage message, bool reliable = true) => this._transport?.SendToHost(message, reliable);
+		public void SendToPeer(int peerId, NetMessage message, bool reliable = true) => this._transport?.Send(peerId, message, reliable);
 
-		public void Broadcast(NetMessage message, int excludePeerId = -1)
+		public void Broadcast(NetMessage message, int excludePeerId = -1, bool reliable = true)
 		{
 			if (this._transport == null || !this.IsHost) return;
 
 			foreach (int peerId in this._connectedPeers.Keys)
 				if (peerId != excludePeerId)
-					this._transport.Send(peerId, message);
+					this._transport.Send(peerId, message, reliable);
 		}
 
 		private void SetTransport(ITransport transport)
@@ -304,13 +356,25 @@ namespace DiveOrDieCoop.Networking
 
 		private void OnMessageReceived(int peerId, NetMessage message)
 		{
-			if (this.IsHost && message?.Type == MessageType.Disconnect)
+			if (message?.Type == MessageType.Disconnect)
 			{
+				if (this.IsHost)
+				{
 #if STEAMWORKS_NET
-				if (this._transport is SteamTransport steamTransport)
-					steamTransport.RemovePeer(peerId, "client disconnected");
+					if (this._transport is SteamTransport steamTransport)
+						steamTransport.RemovePeer(peerId, "client disconnected");
 #endif
-				this.RemovePeer(peerId, "client disconnected");
+					this.RemovePeer(peerId, "client disconnected");
+					return;
+				}
+
+				this._log.LogInfo("Host ended the co-op session.");
+				this._userInitiatedDisconnect = true;
+				this.StopCurrentSession(true, this.TransportKind == NetworkTransportKind.Steam);
+
+				string activeScene = SceneManager.GetActiveScene().name;
+				if (activeScene == "_Hub" || activeScene == "_Diving")
+					this.ReturnToMainMenu();
 				return;
 			}
 
@@ -357,10 +421,16 @@ namespace DiveOrDieCoop.Networking
 				this.IsReconnecting = true;
 				this.RaiseStatus("Connection lost. Steam lobby retained.");
 			}
-			else if (isKick)
+			else if (!this.IsHost && peerId == PeerInfo.HostPeerId)
 			{
+				bool wasSteam = this.TransportKind == NetworkTransportKind.Steam;
 				this.CancelReconnect();
-				this.Disconnect();
+				this.StopCurrentSession(true, wasSteam);
+				this.RaiseStatus(isKick ? $"Disconnected ({reason})." : "Host disconnected.");
+
+				string scene = SceneManager.GetActiveScene().name;
+				if (scene == "_Hub" || scene == "_Diving")
+					this.ReturnToMainMenu();
 			}
 		}
 
@@ -375,13 +445,16 @@ namespace DiveOrDieCoop.Networking
 
 		private void OnConnectionRejected(RejectMessage reject)
 		{
-			this._log.LogWarning($"Connection rejected/kicked: {reject.Reason} - {reject.Detail}");
-			this.RaiseStatus($"Disconnected: {reject.Detail}");
+			string detail = string.IsNullOrEmpty(reject.Detail) ? reject.Reason.ToString() : reject.Detail;
+			this._log.LogWarning($"Connection rejected/kicked: {reject.Reason} - {detail}");
 			this._userInitiatedDisconnect = true;
 			this.CancelReconnect();
 			this.ConnectionRejected?.Invoke(reject);
 			this.StopCurrentSession(true, this.TransportKind == NetworkTransportKind.Steam);
-			this.ReturnToMainMenu();
+			this.RaiseStatus($"Rejected: {detail}");
+
+			if (!IsMainMenuScene(SceneManager.GetActiveScene().name))
+				this.ReturnToMainMenu();
 		}
 
 		private void OnTransportError(Exception ex)
@@ -398,10 +471,13 @@ namespace DiveOrDieCoop.Networking
 
 		private void Update()
 		{
+			string currentScene = SceneManager.GetActiveScene().name;
+			this._hostInDive = currentScene == "_Diving" || Singleton<DivingOrchestrator>.HasInstance();
+			this._hostInMenu = IsMainMenuScene(currentScene);
 			this.TickReconnect();
 
 			int processed = 0;
-			while (processed < 100 && this._inbox.TryDequeue(out Action action))
+			while (processed < 256 && this._inbox.TryDequeue(out Action action))
 			{
 				processed++;
 				try { action(); }
@@ -419,7 +495,6 @@ namespace DiveOrDieCoop.Networking
 				string scene = SceneManager.GetActiveScene().name;
 				if (scene == "_Hub" || scene == "_Diving")
 				{
-					this._isKickingToMenu = true;
 					this.ReturnToMainMenu();
 				}
 			}
@@ -443,10 +518,16 @@ namespace DiveOrDieCoop.Networking
 
 			if (this.ReconnectAttempt > MaxReconnectAttempts)
 			{
+				bool wasSteam = this.TransportKind == NetworkTransportKind.Steam;
 				this.IsReconnecting = false;
 				this.ReconnectAttempt = 0;
-				this.RaiseStatus("Could not reconnect to host. Please rejoin manually.");
 				this.ReconnectExhausted?.Invoke();
+				this.StopCurrentSession(true, wasSteam);
+				this.RaiseStatus("Could not reconnect to host. Returned to main menu.");
+
+				string scene = SceneManager.GetActiveScene().name;
+				if (scene == "_Hub" || scene == "_Diving")
+					this.ReturnToMainMenu();
 				return;
 			}
 
@@ -455,7 +536,7 @@ namespace DiveOrDieCoop.Networking
 
 		private void ReturnToMainMenu()
 		{
-			if (this._isKickingToMenu) return;
+			if (this._isKickingToMenu || IsMainMenuScene(SceneManager.GetActiveScene().name)) return;
 			this._isKickingToMenu = true;
 			this.IsMultiplayerActive = false;
 
@@ -475,12 +556,23 @@ namespace DiveOrDieCoop.Networking
 				return;
 			}
 
-			SceneManager.LoadScene("_MainMenu");
+			SceneManager.LoadScene("MainMenu");
+		}
+
+		private void OnApplicationQuit()
+		{
+			if (this._transport != null)
+			{
+				bool wasSteam = this.TransportKind == NetworkTransportKind.Steam;
+				this.SendGracefulDisconnectNotice();
+				this.StopCurrentSession(true, wasSteam);
+			}
 		}
 
 		private void OnDestroy()
 		{
 			SceneManager.sceneLoaded -= this.OnSceneLoaded;
+			this.SendGracefulDisconnectNotice();
 			this.DetachTransport();
 			this._discovery?.Dispose();
 			if (Instance == this) Instance = null;

@@ -1,4 +1,4 @@
-using DRS.Patterns;
+using DiveOrDieCoop.Diving;
 using ED.Diving;
 using HarmonyLib;
 using UnityEngine;
@@ -28,9 +28,17 @@ namespace DiveOrDieCoop.Patches
 				return false;
 			}
 
-			if (target.name.StartsWith("DiveOrDieCoop.RemoteDiver"))
+			RemoteDiverController remote = target.GetComponent<RemoteDiverController>() ?? target.GetComponentInParent<RemoteDiverController>();
+			if (remote != null)
 			{
-				controller.ChangeState(AIEntityControllerStateType.ROAM);
+				if (EnemyCoopSyncPatches.IsMultiplayerHost() && remote.IsAlive)
+				{
+					SpecialEnemiesSyncPatches.TryStartRemoteLeechLatch(__instance, controller, remote);
+				}
+				else
+				{
+					controller.ChangeState(AIEntityControllerStateType.ROAM);
+				}
 				__result = false;
 				return false;
 			}
@@ -48,4 +56,3 @@ namespace DiveOrDieCoop.Patches
 		}
 	}
 }
-

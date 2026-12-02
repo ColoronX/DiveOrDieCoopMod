@@ -22,6 +22,7 @@ namespace DiveOrDieCoop.Hub
 	{
 		public static HubActionSyncManager Instance { get; private set; }
 		public bool AllowClientCampControl { get; set; } = true;
+		internal static int SuppressNestedConditionTraitRpcDepth;
 
 		private void Awake()
 		{
@@ -223,6 +224,14 @@ namespace DiveOrDieCoop.Hub
 				case HubActionType.LevelUpSurvivor:
 					this.ExecuteHostLevelUpSurvivor(camp, action.Arg1, action.Arg2);
 					break;
+
+				case HubActionType.SetSurvivorLoadoutSlot:
+					this.ExecuteHostSetLoadoutSlot(camp, action.Arg1, action.Arg2, action.Arg3, action.IntArg);
+					break;
+
+				case HubActionType.NotifyObjective:
+					this.ExecuteHostNotifyObjective((ObjectiveGoal)action.IntArg, action.Arg1);
+					break;
 			}
 
 			Singleton<GameState>.Instance?.Save();
@@ -253,8 +262,19 @@ namespace DiveOrDieCoop.Hub
 			{
 				camp.StructureStates.Add(structureId, (StructureState)targetLevel);
 			}
+		}
 
-			Singleton<GameState>.Instance?.ProgressionState?.NotifyObjectives(ObjectiveGoal.BUILD_STRUCTURE_1, structureId);
+		private void ExecuteHostNotifyObjective(ObjectiveGoal goal, string goalId)
+		{
+			ProgressionState prog = Singleton<GameState>.Instance?.ProgressionState;
+			if (prog == null)
+				return;
+
+			prog.NotifyObjectives(goal, goalId ?? string.Empty);
+
+			ObjectiveManager objMgr = FindAnyObjectByType<ObjectiveManager>();
+			if (objMgr != null && objMgr.gameObject.activeInHierarchy)
+				objMgr.UpdateObjectives();
 		}
 
 		private void ExecuteHostAssignBed(CampState camp, string survivorId, int bedIndex)
@@ -452,7 +472,7 @@ namespace DiveOrDieCoop.Hub
 
 		private void ExecuteHostRecruitSurvivor(CampState camp, string survivorId)
 		{
-			SurvivorData survivor = camp.VisitingSurvivors.Find(x => x.Id == survivorId) 
+			SurvivorData survivor = camp.VisitingSurvivors.Find(x => x.Id == survivorId)
 			                     ?? camp.ExpeditionSurvivors.Find(x => x.Id == survivorId);
 			if (survivor != null)
 			{
@@ -467,22 +487,69 @@ namespace DiveOrDieCoop.Hub
 		private void ExecuteHostEquipItem(CampState camp, string survivorId, string itemId)
 		{
 			SurvivorData survivor = camp.GetSurvivor(survivorId);
+			if (survivor == null || string.IsNullOrEmpty(itemId))
+				return;
+
+			Item campEquip = camp.GetItem(ItemType.EQUIPMENT, itemId);
+			if (campEquip?.Data is EquipmentItemData)
+			{
+				survivor.ReplaceEquipment(campEquip.Clone());
+				return;
+			}
+
 			ItemData itemData = HubLootSyncManager.ResolveItemData(itemId);
-			if (survivor != null && itemData is EquipmentItemData eqData)
+			if (itemData is EquipmentItemData eqData)
 			{
 				survivor.ReplaceEquipment(new Item(eqData, 1));
+			}
+		}
+
+		private void ExecuteHostSetLoadoutSlot(CampState camp, string survivorId, string itemId, string countStr, int slotIndex)
+		{
+			if (slotIndex < 0)
+				return;
+
+			SurvivorData survivor = camp.GetSurvivor(survivorId);
+			if (survivor == null)
+				return;
+
+			if (string.IsNullOrEmpty(itemId))
+			{
+				survivor.SetUsable(slotIndex, null);
+				return;
+			}
+
+			int count = int.TryParse(countStr, out int parsed) && parsed > 0 ? parsed : 1;
+
+			List<Item> campUsables = camp.GetItems(ItemType.USABLES);
+			Item campItem = campUsables?.Find(x => x?.Data != null && x.Data.Id == itemId);
+			if (campItem != null)
+			{
+				Item cloned = campItem.Clone();
+				cloned.SetCount(count);
+				survivor.SetUsable(slotIndex, cloned);
+				return;
+			}
+
+			ItemData data = HubLootSyncManager.ResolveItemData(itemId);
+			if (data != null)
+			{
+				survivor.SetUsable(slotIndex, new Item(data, count));
 			}
 		}
 
 		private void ExecuteHostLevelUpSurvivor(CampState camp, string survivorId, string resultJson)
 		{
 			SurvivorData survivor = camp.GetSurvivor(survivorId);
-			if (survivor == null) return;
+			if (survivor == null || survivor.Level >= 12 || survivor.Experience < Const.LEVEL_EXP[survivor.Level - 1])
+				return;
 
 			try
 			{
-				SurvivorLevelUpResult result = JsonConvert.DeserializeObject<SurvivorLevelUpResult>(resultJson);
+				SurvivorLevelUpResult result = JsonConvert.DeserializeObject<SurvivorLevelUpResult>(resultJson, HubSyncManager.JsonSettings);
 				if (result == null) return;
+
+				string mannedStructure = camp.GetMannedStructure(survivor.Id);
 
 				if (result.RemovedTraitAndSkills != null)
 				{
@@ -504,9 +571,12 @@ namespace DiveOrDieCoop.Hub
 							{
 								survivor.RemoveTrait(existingGroupTrait.Id);
 							}
-							survivor.AddTrait(cloned);
+							survivor.AddTrait(cloned, false);
 						}
 					}
+
+					if (!string.IsNullOrEmpty(mannedStructure) && camp.GetMannedStructure(survivor.Id) != mannedStructure)
+						camp.SetManningSurvivor(mannedStructure, survivor.Id, true);
 				}
 
 				if (result.PointsDistribution != null)
@@ -649,6 +719,11 @@ namespace DiveOrDieCoop.Hub
 	[HarmonyPatch(typeof(CampState), nameof(CampState.AddExpedition), new Type[] { typeof(int), typeof(Expedition) })]
 	internal static class CampState_AddExpedition_Patch
 	{
+		private static void Prefix()
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth++;
+		}
+
 		private static void Postfix([HarmonyArgument(0)] int index, [HarmonyArgument(1)] Expedition expedition)
 		{
 			if (!HubSyncManager.IsApplyingSync && expedition != null && expedition.Data != null)
@@ -657,6 +732,12 @@ namespace DiveOrDieCoop.Hub
 				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.StartExpedition, expedition.Data.Id, participantsJson, "", index);
 				HubActionSyncManager.Instance?.SyncClientCampStateToHost();
 			}
+		}
+
+		private static Exception Finalizer(Exception __exception)
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth = Mathf.Max(0, HubActionSyncManager.SuppressNestedConditionTraitRpcDepth - 1);
+			return __exception;
 		}
 	}
 
@@ -704,8 +785,8 @@ namespace DiveOrDieCoop.Hub
 				{
 					if (m.IsGenericMethod) continue;
 					string name = m.Name.ToLowerInvariant();
-					if (name.Contains("collect") || name.Contains("net") || name.Contains("harvest") || 
-					    name.Contains("fish") || name.Contains("transfer") || name.Contains("click") || 
+					if (name.Contains("collect") || name.Contains("net") || name.Contains("harvest") ||
+					    name.Contains("fish") || name.Contains("transfer") || name.Contains("click") ||
 					    name.Contains("empty") || name.Contains("button"))
 					{
 						list.Add(m);
@@ -728,26 +809,46 @@ namespace DiveOrDieCoop.Hub
 	[HarmonyPatch(typeof(CampState), nameof(CampState.SetManningSurvivor))]
 	internal static class CampState_SetManningSurvivor_Patch
 	{
+		private static void Prefix()
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth++;
+		}
+
 		private static void Postfix([HarmonyArgument(0)] string structure, [HarmonyArgument(1)] string survivorId)
 		{
 			if (!HubSyncManager.IsApplyingSync)
 			{
 				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.SetManningSurvivor, structure, survivorId);
-				HubActionSyncManager.Instance?.SyncClientCampStateToHost();
 			}
+		}
+
+		private static Exception Finalizer(Exception __exception)
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth = Mathf.Max(0, HubActionSyncManager.SuppressNestedConditionTraitRpcDepth - 1);
+			return __exception;
 		}
 	}
 
 	[HarmonyPatch(typeof(CampState), nameof(CampState.RemoveManningSurvivor), new Type[] { typeof(string) })]
 	internal static class CampState_RemoveManningSurvivor_Patch
 	{
+		private static void Prefix()
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth++;
+		}
+
 		private static void Postfix([HarmonyArgument(0)] string structure)
 		{
 			if (!HubSyncManager.IsApplyingSync)
 			{
 				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.RemoveManningSurvivor, structure);
-				HubActionSyncManager.Instance?.SyncClientCampStateToHost();
 			}
+		}
+
+		private static Exception Finalizer(Exception __exception)
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth = Mathf.Max(0, HubActionSyncManager.SuppressNestedConditionTraitRpcDepth - 1);
+			return __exception;
 		}
 	}
 
@@ -804,33 +905,63 @@ namespace DiveOrDieCoop.Hub
 			{
 				foreach (MethodInfo m in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
 				{
+					if (m.GetParameters().Length != 0 || m.IsGenericMethod)
+						continue;
+
+					if (m.Name.IndexOf("Update", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					    m.Name.IndexOf("Refresh", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					    m.Name.IndexOf("Display", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					    m.Name.IndexOf("Show", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					    m.Name.IndexOf("Hide", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					    m.Name.IndexOf("Rebuild", StringComparison.OrdinalIgnoreCase) >= 0)
+					{
+						continue;
+					}
+
 					if (m.Name.IndexOf("build", StringComparison.OrdinalIgnoreCase) >= 0 ||
 					    m.Name.IndexOf("upgrade", StringComparison.OrdinalIgnoreCase) >= 0)
 					{
-						if (m.GetParameters().Length == 0 && !m.IsGenericMethod)
-						{
-							list.Add(m);
-						}
+						list.Add(m);
 					}
 				}
 			}
 			return list;
 		}
 
-		[HarmonyPostfix]
-		private static void Postfix(object __instance)
+		private static int GetCurrentStructureTier(string menuId)
 		{
-			if (!HubSyncManager.IsApplyingSync && __instance is Menu menu && !string.IsNullOrEmpty(menu.MenuId))
-			{
-				int nextTier = 1;
-				if (Singleton<GameState>.Instance?.CampState?.StructureStates != null &&
-				    Singleton<GameState>.Instance.CampState.StructureStates.TryGetValue(menu.MenuId, out var curState))
-				{
-					nextTier = (int)curState + 1;
-				}
+			if (string.IsNullOrEmpty(menuId))
+				return -1;
 
-				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.UpgradeStructure, menu.MenuId, "", "", nextTier);
-				HubActionSyncManager.Instance?.SyncClientCampStateToHost();
+			var states = Singleton<GameState>.Instance?.CampState?.StructureStates;
+			if (states != null && states.TryGetValue(menuId, out var state))
+				return (int)state;
+
+			return 0;
+		}
+
+		[HarmonyPrefix]
+		private static void Prefix(object __instance, out int __state)
+		{
+			__state = (__instance is Menu menu && !string.IsNullOrEmpty(menu.MenuId))
+				? GetCurrentStructureTier(menu.MenuId)
+				: -1;
+		}
+
+		[HarmonyPostfix]
+		private static void Postfix(object __instance, int __state)
+		{
+			if (HubSyncManager.IsApplyingSync || __state < 0)
+				return;
+
+			if (__instance is Menu menu && !string.IsNullOrEmpty(menu.MenuId))
+			{
+				int afterTier = GetCurrentStructureTier(menu.MenuId);
+				if (afterTier > __state)
+				{
+					HubActionSyncManager.Instance?.OnLocalAction(HubActionType.UpgradeStructure, menu.MenuId, "", "", afterTier);
+					HubActionSyncManager.Instance?.SyncClientCampStateToHost();
+				}
 			}
 		}
 	}
@@ -853,18 +984,71 @@ namespace DiveOrDieCoop.Hub
 	[HarmonyPatch(typeof(SurvivorData), nameof(SurvivorData.ConfirmLevelUp))]
 	internal static class SurvivorData_ConfirmLevelUp_Patch
 	{
+		private static void Prefix()
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth++;
+		}
+
 		private static void Postfix(SurvivorData __instance, [HarmonyArgument(0)] SurvivorLevelUpResult result)
 		{
 			if (!HubSyncManager.IsApplyingSync && NetworkManager.Instance != null && NetworkManager.Instance.IsConnected && !NetworkManager.Instance.IsHost)
 			{
 				try
 				{
-					string resultJson = JsonConvert.SerializeObject(result);
+					string resultJson = JsonConvert.SerializeObject(result, Formatting.None, HubSyncManager.JsonSettings);
 					HubActionSyncManager.Instance?.OnLocalAction(HubActionType.LevelUpSurvivor, __instance.Id, resultJson);
-					HubActionSyncManager.Instance?.SyncClientCampStateToHost();
 				}
 				catch { }
 			}
+		}
+
+		private static Exception Finalizer(Exception __exception)
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth = Mathf.Max(0, HubActionSyncManager.SuppressNestedConditionTraitRpcDepth - 1);
+			return __exception;
+		}
+	}
+
+	[HarmonyPatch(typeof(SurvivorLevelUpPanel), nameof(SurvivorLevelUpPanel.ValidateLevelUpProcess))]
+	internal static class SurvivorLevelUpPanel_ValidateLevelUpProcess_Patch
+	{
+		private static void Prefix()
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth++;
+		}
+
+		private static Exception Finalizer(Exception __exception)
+		{
+			HubActionSyncManager.SuppressNestedConditionTraitRpcDepth = Mathf.Max(0, HubActionSyncManager.SuppressNestedConditionTraitRpcDepth - 1);
+			return __exception;
+		}
+	}
+
+	[HarmonyPatch(typeof(MenuTownhall), nameof(MenuTownhall.LevelUp), new Type[] { typeof(Action) })]
+	internal static class MenuTownhall_LevelUp_Guard_Patch
+	{
+		private static bool Prefix(MenuTownhall __instance)
+		{
+			SurvivorTownhallCard card = AccessTools.Field(typeof(MenuTownhall), "_selectedSurvivorCard")?.GetValue(__instance) as SurvivorTownhallCard;
+			SurvivorData data = card?.GetData();
+			if (data == null)
+				return false;
+
+			SurvivorData fresh = Singleton<GameState>.Instance?.CampState?.GetSurvivor(data.Id);
+			if (fresh == null || fresh.Level >= 12 || fresh.Experience < Const.LEVEL_EXP[fresh.Level - 1])
+			{
+				__instance.UpdateSurvivorList();
+				__instance.UpdateTownhallLevelUpIndicator();
+				return false;
+			}
+
+			if (!ReferenceEquals(fresh, data))
+			{
+				__instance.UpdateSurvivorList();
+				__instance.SelectSurvivor(fresh.Id);
+			}
+
+			return true;
 		}
 	}
 
@@ -897,6 +1081,9 @@ namespace DiveOrDieCoop.Hub
 	{
 		private static void Postfix(SurvivorData __instance, SurvivorTraitData traitData, bool allowQuickLearnerBump)
 		{
+			if (HubActionSyncManager.SuppressNestedConditionTraitRpcDepth > 0)
+				return;
+
 			if (!HubSyncManager.IsApplyingSync && traitData != null && NetworkManager.Instance != null && !NetworkManager.Instance.IsHost)
 			{
 				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.SetSurvivorUsable, __instance.Id, traitData.Id);
@@ -909,6 +1096,9 @@ namespace DiveOrDieCoop.Hub
 	{
 		private static void Postfix(SurvivorData __instance, SurvivorConditionData survivorConditionData)
 		{
+			if (HubActionSyncManager.SuppressNestedConditionTraitRpcDepth > 0)
+				return;
+
 			if (!HubSyncManager.IsApplyingSync && survivorConditionData != null && survivorConditionData.Id != "InInfirmary" && NetworkManager.Instance != null && !NetworkManager.Instance.IsHost)
 			{
 				HubActionSyncManager.Instance?.OnLocalAction(HubActionType.SetSurvivorUsable, __instance.Id, survivorConditionData.Id);
@@ -930,7 +1120,7 @@ namespace DiveOrDieCoop.Hub
 			}
 		}
 	}
-	
+
 
 	[HarmonyPatch(typeof(MenuLighthouse), "LaunchExpedition")]
 	internal static class MenuLighthouse_LaunchExpedition_Patch
@@ -943,5 +1133,66 @@ namespace DiveOrDieCoop.Hub
 			}
 		}
 	}
-}
 
+	[HarmonyPatch(typeof(SurvivorData), nameof(SurvivorData.SetUsable))]
+	internal static class SurvivorData_SetUsable_CoopPatch
+	{
+		private static void Postfix(SurvivorData __instance, int index, Item item)
+		{
+			if (HubSyncManager.IsApplyingSync || __instance == null)
+				return;
+
+			if (SceneManager.GetActiveScene().name != "_Hub")
+				return;
+
+			string itemId = item?.Data != null ? item.Data.Id : string.Empty;
+			string countStr = item != null ? Mathf.Max(1, item.Count).ToString() : "0";
+
+			HubActionSyncManager.Instance?.OnLocalAction(
+				HubActionType.SetSurvivorLoadoutSlot,
+				__instance.Id,
+				itemId,
+				countStr,
+				index);
+		}
+	}
+
+	[HarmonyPatch(typeof(SurvivorData), nameof(SurvivorData.ReplaceEquipment))]
+	internal static class SurvivorData_ReplaceEquipment_CoopPatch
+	{
+		private static void Postfix(SurvivorData __instance, Item item)
+		{
+			if (HubSyncManager.IsApplyingSync || __instance == null || item?.Data == null)
+				return;
+
+			if (SceneManager.GetActiveScene().name != "_Hub")
+				return;
+
+			HubActionSyncManager.Instance?.OnLocalAction(
+				HubActionType.EquipItem,
+				__instance.Id,
+				item.Data.Id);
+		}
+	}
+
+	[HarmonyPatch(typeof(ProgressionState), nameof(ProgressionState.NotifyObjectives))]
+	internal static class ProgressionState_NotifyObjectives_CoopPatch
+	{
+		private static void Postfix([HarmonyArgument(0)] ObjectiveGoal goal, [HarmonyArgument(1)] string goalId)
+		{
+			if (HubSyncManager.IsApplyingSync)
+				return;
+
+			NetworkManager net = NetworkManager.Instance;
+			if (net == null || !net.IsConnected || net.IsHost)
+				return;
+
+			HubActionSyncManager.Instance?.OnLocalAction(
+				HubActionType.NotifyObjective,
+				goalId ?? string.Empty,
+				string.Empty,
+				string.Empty,
+				(int)goal);
+		}
+	}
+}

@@ -128,6 +128,16 @@ namespace DiveOrDieCoop.Hub
 				{
 					this.RecordClientPickup(peerId, msg.StringArg);
 				}
+				else if (msg.Action == DiveStateAction.CollectBlackBox)
+				{
+					if (!string.IsNullOrEmpty(msg.StringArg))
+						this.RecordClientPickup(peerId, msg.StringArg);
+				}
+				else if (msg.Action == DiveStateAction.CollectBlackBox)
+				{
+					if (!string.IsNullOrEmpty(msg.StringArg))
+						this.RecordClientPickup(peerId, msg.StringArg);
+				}
 				else if (msg.Action == DiveStateAction.AddExperiencePoints)
 				{
 					if (Singleton<GameState>.Instance?.ProgressionState?.divingState != null)

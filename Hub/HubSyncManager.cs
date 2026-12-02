@@ -139,6 +139,7 @@ namespace DiveOrDieCoop.Hub
 					ProgressionStateJson = progJson,
 					PoolStateJson = poolJson
 				}.ToNetMessage());
+				this.SendMapFogToPeer(peerId);
 				this._log.LogInfo($"[Host] Sent synchronized Hub state to peer {peerId}.");
 			}
 			catch (Exception ex)
@@ -152,15 +153,33 @@ namespace DiveOrDieCoop.Hub
 			if (scene.name == "_Hub")
 			{
 				this.HasReceivedPostDiveSync = false;
+				this._lastCampJson = null;
+				this._lastProgJson = null;
+				this._lastPoolJson = null;
 			}
 
-			HubOrchestrator orchestrator = FindObjectOfType<HubOrchestrator>();
+			HubOrchestrator orchestrator = FindAnyObjectByType<HubOrchestrator>();
 			if (orchestrator != null && this._currentOrchestrator != orchestrator)
 			{
 				this._currentOrchestrator = orchestrator;
-				if (NetworkManager.Instance != null && !NetworkManager.Instance.IsHost)
+				if (NetworkManager.Instance != null && NetworkManager.Instance.IsConnected)
 				{
-					NetworkManager.Instance.SendToHost(new HubSyncRequestMessage().ToNetMessage());
+					if (NetworkManager.Instance.IsHost)
+					{
+						this.RefreshLocalLibraryMapFromDisk();
+						foreach (int peerId in NetworkManager.Instance.ConnectedPeers.Keys)
+							this.SendMapFogToPeer(peerId);
+					}
+					else
+					{
+						NetworkManager.Instance.SendToHost(new HubSyncRequestMessage().ToNetMessage());
+						if (this._clientSyncedMapFogPng != null)
+							this.ApplyMapFogToLibraryUi(this._clientSyncedMapFogPng);
+					}
+				}
+				else
+				{
+					this.RefreshLocalLibraryMapFromDisk();
 				}
 			}
 			else if (orchestrator == null && this._currentOrchestrator != null)
@@ -181,6 +200,8 @@ namespace DiveOrDieCoop.Hub
 			{
 				return;
 			}
+
+			this.ReconcileHostCraftObjectives();
 
 			try
 			{
@@ -204,6 +225,149 @@ namespace DiveOrDieCoop.Hub
 			catch { }
 		}
 
+		private static MethodInfo _loadImageMethod;
+		private byte[] _clientSyncedMapFogPng;
+
+		private void SendMapFogToPeer(int peerId)
+		{
+			NetworkManager net = NetworkManager.Instance;
+			GameState gs = Singleton<GameState>.Instance;
+			if (net == null || !net.IsHost || gs == null || gs.CurrentSaveSlot < 0)
+				return;
+
+			try
+			{
+				string mapPath = DiveOrDieCoop.Patches.CoopSavePathHelper.MapPath(gs.CurrentSaveSlot);
+				byte[] pngBytes = System.IO.File.Exists(mapPath)
+					? System.IO.File.ReadAllBytes(mapPath)
+					: Array.Empty<byte>();
+				net.SendToPeer(peerId, new NetMessage(MessageType.MapFogSync, pngBytes), reliable: true);
+			}
+			catch (Exception ex)
+			{
+				this._log.LogWarning($"[Host] Failed to send map fog to peer {peerId}: {ex.Message}");
+			}
+		}
+
+		private void ApplySyncedMapFog(byte[] pngBytes)
+		{
+			this._clientSyncedMapFogPng = pngBytes ?? Array.Empty<byte>();
+
+			try
+			{
+				string mapPath = DiveOrDieCoop.Patches.CoopSavePathHelper.MapPath(-1);
+				if (this._clientSyncedMapFogPng.Length > 0)
+				{
+					string dir = System.IO.Path.GetDirectoryName(mapPath);
+					if (!string.IsNullOrEmpty(dir))
+						System.IO.Directory.CreateDirectory(dir);
+					System.IO.File.WriteAllBytes(mapPath, this._clientSyncedMapFogPng);
+				}
+				else if (System.IO.File.Exists(mapPath))
+				{
+					System.IO.File.Delete(mapPath);
+				}
+			}
+			catch (Exception ex)
+			{
+				this._log.LogWarning($"[Client] Failed writing synced map fog file: {ex.Message}");
+			}
+
+			this.ApplyMapFogToLibraryUi(this._clientSyncedMapFogPng);
+		}
+
+		public void RefreshLocalLibraryMapFromDisk()
+		{
+			NetworkManager net = NetworkManager.Instance;
+			bool isClient = net != null && net.IsConnected && !net.IsHost;
+
+			if (isClient && this._clientSyncedMapFogPng != null)
+			{
+				this.ApplyMapFogToLibraryUi(this._clientSyncedMapFogPng);
+				return;
+			}
+
+			GameState gs = Singleton<GameState>.Instance;
+			int slot = isClient ? -1 : (gs != null ? gs.CurrentSaveSlot : -1);
+			if (!isClient && slot < 0)
+				return;
+
+			try
+			{
+				string mapPath = DiveOrDieCoop.Patches.CoopSavePathHelper.MapPath(slot);
+				byte[] pngBytes = System.IO.File.Exists(mapPath)
+					? System.IO.File.ReadAllBytes(mapPath)
+					: Array.Empty<byte>();
+				this.ApplyMapFogToLibraryUi(pngBytes);
+			}
+			catch (Exception ex)
+			{
+				this._log.LogWarning($"Failed refreshing local library map from disk: {ex.Message}");
+			}
+		}
+
+		private void ApplyMapFogToLibraryUi(byte[] pngBytes)
+		{
+			MenuLibraryTabMap tabMap = FindAnyObjectByType<MenuLibraryTabMap>(FindObjectsInactive.Include);
+			if (tabMap == null)
+				return;
+
+			try
+			{
+				RenderTexture unveilRt = AccessTools.Field(typeof(MenuLibraryTabMap), "_unveilRenderTexture")?.GetValue(tabMap) as RenderTexture;
+				if (unveilRt != null)
+				{
+					if (!unveilRt.IsCreated())
+						unveilRt.Create();
+					if (pngBytes != null && pngBytes.Length > 0)
+					{
+						if (_loadImageMethod == null)
+						{
+							Type imgConv = AccessTools.TypeByName("UnityEngine.ImageConversion");
+							_loadImageMethod = imgConv?.GetMethod("LoadImage", new[] { typeof(Texture2D), typeof(byte[]) });
+						}
+
+						if (_loadImageMethod != null)
+						{
+							Texture2D tex = new Texture2D(2, 2);
+							bool loaded = (bool)_loadImageMethod.Invoke(null, new object[] { tex, pngBytes });
+							if (loaded)
+								Graphics.Blit(tex, unveilRt);
+							Destroy(tex);
+						}
+					}
+					else
+					{
+						RenderTexture prev = RenderTexture.active;
+						RenderTexture.active = unveilRt;
+						GL.Clear(false, true, Const.FOG_COLOR);
+						RenderTexture.active = prev;
+					}
+				}
+
+				CampState camp = Singleton<GameState>.Instance?.CampState;
+				List<ED.Diving.MapLocation> allLocs = AccessTools.Field(typeof(MenuLibraryTabMap), "_mapLocations")?.GetValue(tabMap) as List<ED.Diving.MapLocation>;
+				if (camp != null && allLocs != null)
+				{
+					List<ED.Diving.MapLocation> unlocked = new List<ED.Diving.MapLocation>();
+					for (int i = 0; i < allLocs.Count; i++)
+					{
+						ED.Diving.MapLocation loc = allLocs[i];
+						if (loc != null && camp.GetItem(ItemType.MAP, loc.LocationId) != null)
+							unlocked.Add(loc);
+					}
+
+					AccessTools.Field(typeof(MenuLibraryTabMap), "_unlockedMapLocations")?.SetValue(tabMap, unlocked);
+					AccessTools.Method(typeof(MenuLibraryTabMap), "InitializeLocations")?.Invoke(tabMap, new object[] { unlocked });
+					AccessTools.Method(typeof(MenuLibraryTabMap), "RefreshNoAreaCover")?.Invoke(tabMap, null);
+				}
+			}
+			catch (Exception ex)
+			{
+				this._log.LogWarning($"[Client] Failed applying synced map fog to Library UI: {ex.Message}");
+			}
+		}
+
 		private void OnMessageReceived(int peerId, NetMessage message)
 		{
 			NetworkManager net = NetworkManager.Instance;
@@ -211,7 +375,15 @@ namespace DiveOrDieCoop.Hub
 
 			if (message.Type == MessageType.HubSyncRequest && net.IsHost)
 			{
-				this.SendFullStateTo(peerId);
+				ProgressionState prog = Singleton<GameState>.Instance?.ProgressionState;
+				bool hostPendingHubPreProcess = prog != null &&
+					(prog.skippedDay || (prog.divingState != null && prog.divingState.diveFinished && !prog.divingState.postDiveProcessed));
+				if (!hostPendingHubPreProcess)
+					this.SendFullStateTo(peerId);
+			}
+			else if (message.Type == MessageType.MapFogSync && !net.IsHost)
+			{
+				this.ApplySyncedMapFog(message.Payload);
 			}
 			else if (message.Type == MessageType.HubStateSync)
 			{
@@ -222,6 +394,7 @@ namespace DiveOrDieCoop.Hub
 					if (HubActionSyncManager.Instance != null && HubActionSyncManager.Instance.AllowClientCampControl)
 					{
 						this.ApplySyncedState(msg);
+						this.ReconcileHostCraftObjectives();
 						Singleton<GameState>.Instance?.Save();
 						this.RefreshHubUI();
 						this.ForceSendSync();
@@ -255,18 +428,129 @@ namespace DiveOrDieCoop.Hub
 			}
 		}
 
+		private int _lastObjectiveManagerId;
+		private string _lastObjectivesSignature;
+
+		private void SyncHubMenuStateAndObjectives()
+		{
+			ProgressionState prog = Singleton<GameState>.Instance?.ProgressionState;
+			if (prog == null)
+				return;
+
+			HubMenuManager menuManager = FindAnyObjectByType<HubMenuManager>();
+			if (menuManager != null)
+			{
+				foreach (string menuId in Const.MENUS)
+				{
+					try
+					{
+						menuManager.SetMenuLock(menuId, prog.IsMenuLocked(menuId));
+						menuManager.SetMenuMark(menuId, prog.IsMenuMarked(menuId));
+						bool highlighted = prog.highlightedMenus != null && prog.highlightedMenus.Contains(menuId);
+						menuManager.SetMenuHighlight(menuId, highlighted);
+					}
+					catch { }
+				}
+
+				try
+				{
+					menuManager.UpdateAvailableMenus();
+					menuManager.UpdateMenuNavigation();
+					menuManager.UpdateSideBarState();
+				}
+				catch { }
+			}
+
+			NetworkManager net = NetworkManager.Instance;
+			if (net != null && net.IsConnected && !net.IsHost)
+			{
+				ObjectiveManager objMgr = FindAnyObjectByType<ObjectiveManager>();
+				if (objMgr != null && objMgr.gameObject.activeInHierarchy)
+				{
+					string sig = BuildObjectivesSignature(prog.activeObjectives);
+					int mgrId = objMgr.GetInstanceID();
+					if (mgrId != this._lastObjectiveManagerId || sig != this._lastObjectivesSignature)
+					{
+						this._lastObjectiveManagerId = mgrId;
+						this._lastObjectivesSignature = sig;
+						objMgr.UpdateObjectives();
+					}
+				}
+			}
+		}
+
+		private static string BuildObjectivesSignature(List<ObjectiveData> objectives)
+		{
+			if (objectives == null || objectives.Count == 0)
+				return string.Empty;
+
+			System.Text.StringBuilder sb = new System.Text.StringBuilder(objectives.Count * 24);
+			for (int i = 0; i < objectives.Count; i++)
+			{
+				ObjectiveData o = objectives[i];
+				if (o == null) continue;
+				sb.Append(o.Id).Append(':').Append(o.ObjectiveGoalCurrentCount).Append(';');
+			}
+			return sb.ToString();
+		}
+
+		private void ReconcileHostCraftObjectives()
+		{
+			NetworkManager net = NetworkManager.Instance;
+			if (net != null && net.IsConnected && !net.IsHost)
+				return;
+
+			GameState gs = Singleton<GameState>.Instance;
+			CampState camp = gs?.CampState;
+			ProgressionState prog = gs?.ProgressionState;
+			if (camp == null || prog?.activeObjectives == null || prog.activeObjectives.Count == 0)
+				return;
+
+			bool updated = false;
+			for (int i = 0; i < prog.activeObjectives.Count; i++)
+			{
+				ObjectiveData obj = prog.activeObjectives[i];
+				if (obj == null ||
+					obj.ObjectiveGoal != ObjectiveGoal.CRAFT ||
+					string.IsNullOrEmpty(obj.ObjectiveGoalId) ||
+					obj.ObjectiveGoalCurrentCount >= obj.ObjectiveGoalRequiredAmount)
+				{
+					continue;
+				}
+
+				if (camp.GetHeldItemCount(ItemType.USABLE_TOOL, obj.ObjectiveGoalId) > 0 ||
+					camp.GetHeldItemCount(ItemType.EQUIPMENT, obj.ObjectiveGoalId) > 0 ||
+					camp.GetHeldItemCount(ItemType.UPGRADE, obj.ObjectiveGoalId) > 0)
+				{
+					obj.Autocomplete();
+					updated = true;
+				}
+			}
+
+			if (updated)
+			{
+				ObjectiveManager objMgr = FindAnyObjectByType<ObjectiveManager>();
+				if (objMgr != null && objMgr.gameObject.activeInHierarchy)
+					objMgr.UpdateObjectives();
+
+				Singleton<GameState>.Instance?.Save();
+				this.ForceSendSync();
+			}
+		}
+
 		public void RefreshHubUI()
 		{
 			if (this._currentOrchestrator != null)
 			{
 				AccessTools.Method(typeof(HubOrchestrator), "UpdateWidgetsAndMenu")?.Invoke(this._currentOrchestrator, null);
 
-				HubEnvironmentManager env = FindObjectOfType<HubEnvironmentManager>();
+				HubEnvironmentManager env = FindAnyObjectByType<HubEnvironmentManager>();
 				if (env != null && Singleton<GameState>.Instance?.ProgressionState != null)
 				{
 					env.SetEnvironment(Singleton<GameState>.Instance.ProgressionState.hubEnvironmentType);
 				}
 
+				this.SyncHubMenuStateAndObjectives();
 				this.RefreshOpenMenuUI();
 			}
 
@@ -281,7 +565,7 @@ namespace DiveOrDieCoop.Hub
 
 		private void RefreshOpenMenuUI()
 		{
-			HubMenuManager menuManager = FindObjectOfType<HubMenuManager>();
+			HubMenuManager menuManager = FindAnyObjectByType<HubMenuManager>();
 			if (menuManager == null || menuManager.CurrentOpenMenu == null) return;
 
 			Menu openMenu = menuManager.CurrentOpenMenu;
@@ -345,6 +629,60 @@ namespace DiveOrDieCoop.Hub
 							selectedPanel.Display(craftableData);
 						}
 					}
+				}
+			}
+			else if (openMenu is MenuDivingDeck divingDeck)
+			{
+				MenuDivingDeckSurvivorLoadout loadout = AccessTools.Field(typeof(MenuDivingDeck), "_survivorLoadout")?.GetValue(divingDeck) as MenuDivingDeckSurvivorLoadout;
+				if (loadout != null && (loadout.SelectionInventory == null || !loadout.SelectionInventory.IsDisplayed))
+				{
+					SurvivorData current = AccessTools.Field(typeof(MenuDivingDeckSurvivorLoadout), "_survivorData")?.GetValue(loadout) as SurvivorData;
+					if (current != null)
+					{
+						SurvivorData fresh = Singleton<GameState>.Instance?.CampState?.GetSurvivor(current.Id);
+						if (fresh != null)
+						{
+							loadout.SetData(fresh);
+							divingDeck.UpdateSelectedSurvivorStats();
+						}
+					}
+				}
+			}
+			else if (openMenu is MenuTownhall townhall)
+			{
+				SurvivorLevelUpPanel levelUpPanel = AccessTools.Field(typeof(MenuTownhall), "_survivorLevelUpPanel")?.GetValue(townhall) as SurvivorLevelUpPanel;
+				bool levelUpOpen = levelUpPanel != null && levelUpPanel.gameObject.activeSelf;
+
+				if (levelUpOpen)
+				{
+					FieldInfo curSurvField = AccessTools.Field(typeof(SurvivorLevelUpPanel), "_currentLevelingUpSurvivor");
+					SurvivorData cur = curSurvField?.GetValue(levelUpPanel) as SurvivorData;
+					SurvivorData fresh = cur != null ? Singleton<GameState>.Instance?.CampState?.GetSurvivor(cur.Id) : null;
+
+					if (fresh == null || fresh.Level >= 12 || fresh.Experience < Const.LEVEL_EXP[fresh.Level - 1])
+					{
+						object proc = AccessTools.Field(typeof(SurvivorLevelUpPanel), "_currentLevelUpProcess")?.GetValue(levelUpPanel);
+						if (proc != null)
+							levelUpPanel.CloseButton();
+						else
+							townhall.OnLevelUpComplete();
+
+						townhall.UpdateSurvivorList();
+						townhall.UpdateTownhallLevelUpIndicator();
+					}
+					else
+					{
+						curSurvField?.SetValue(levelUpPanel, fresh);
+					}
+				}
+				else
+				{
+					SurvivorTownhallCard selectedCard = AccessTools.Field(typeof(MenuTownhall), "_selectedSurvivorCard")?.GetValue(townhall) as SurvivorTownhallCard;
+					string selectedId = selectedCard?.GetData()?.Id;
+					townhall.UpdateSurvivorList();
+					townhall.UpdateTownhallLevelUpIndicator();
+					if (!string.IsNullOrEmpty(selectedId) && Singleton<GameState>.Instance?.CampState?.GetSurvivor(selectedId) != null)
+						townhall.SelectSurvivor(selectedId);
 				}
 			}
 		}
@@ -435,6 +773,15 @@ namespace DiveOrDieCoop.Hub
 				return false;
 			}
 			return true;
+		}
+	}
+
+	[HarmonyPatch(typeof(MenuLibraryTabMap), "DisplayInternal")]
+	internal static class MenuLibraryTabMap_DisplayInternal_CoopPatch
+	{
+		private static void Prefix()
+		{
+			HubSyncManager.Instance?.RefreshLocalLibraryMapFromDisk();
 		}
 	}
 }

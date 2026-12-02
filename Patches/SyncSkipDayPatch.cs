@@ -28,7 +28,7 @@ namespace DiveOrDieCoop.Patches
 			{
 				if (NetworkManager.Instance.IsHost)
 				{
-					NetworkManager.Instance.Broadcast(message, peerId);
+					NetworkManager.Instance.Broadcast(message, -1);
 				}
 
 				IsApplyingRemoteSkip = true;

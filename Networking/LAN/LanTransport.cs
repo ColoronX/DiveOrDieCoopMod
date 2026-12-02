@@ -71,13 +71,13 @@ namespace DiveOrDieCoop.Networking.LAN
 			this.IsHost = false;
 		}
 
-		public void Send(int peerId, NetMessage message)
+		public void Send(int peerId, NetMessage message, bool reliable = true)
 		{
 			if (!this.IsHost || message == null) return;
 			if (this._peers.TryGetValue(peerId, out PeerConnection peer)) peer.EnqueueMessage(message);
 		}
 
-		public void SendToHost(NetMessage message)
+		public void SendToHost(NetMessage message, bool reliable = true)
 		{
 			if (this.IsHost || this._hostSideConnection == null || message == null) return;
 			this._hostSideConnection.EnqueueMessage(message);
@@ -139,6 +139,13 @@ namespace DiveOrDieCoop.Networking.LAN
 				if (hello.ProtocolVersion != ProtocolVersion.Current)
 				{
 					SendRejectAndClose(client, RejectReason.ProtocolMismatch, "Protocol version mismatch.");
+					return;
+				}
+
+				string busyReason = this._hostParams.BusyReasonProvider?.Invoke();
+				if (!string.IsNullOrEmpty(busyReason))
+				{
+					SendRejectAndClose(client, RejectReason.HostBusy, busyReason);
 					return;
 				}
 

@@ -1,10 +1,12 @@
 using System.Collections.Generic;
 using DiveOrDieCoop.Diving;
 using DiveOrDieCoop.Networking;
+using DRS.Patterns;
+using ED.Hub;
 using HarmonyLib;
 using TMPro;
-using ED.Hub;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace DiveOrDieCoop.Patches
@@ -12,6 +14,89 @@ namespace DiveOrDieCoop.Patches
 	[HarmonyPatch(typeof(MenuDivingDeck))]
 	public static class MenuDivingDeckPatches
 	{
+		private static string _defaultDiveButtonText;
+		private static bool _hasCoopOverride;
+
+		[HarmonyPatch("InitializeInternal")]
+		[HarmonyPostfix]
+		private static void InitializeInternal_Postfix()
+		{
+			_defaultDiveButtonText = null;
+			_hasCoopOverride = false;
+		}
+
+		private static bool IsCoopDiveButtonLabel(string text)
+		{
+			if (string.IsNullOrEmpty(text))
+				return false;
+
+			return text == "READY UP" ||
+				text == "UNREADY" ||
+				text == "START EXPEDITION" ||
+				text.StartsWith("WAITING (");
+		}
+
+		private static bool IsValidDefaultDiveButtonLabel(string text)
+		{
+			if (string.IsNullOrWhiteSpace(text))
+				return false;
+
+			string trimmed = text.Trim();
+			if (trimmed == "-" || trimmed.Contains("<sprite"))
+				return false;
+
+			return !IsCoopDiveButtonLabel(trimmed);
+		}
+
+		private static TextMeshProUGUI FindDiveButtonLabel(Button diveBtn)
+		{
+			if (diveBtn == null)
+				return null;
+
+			TextMeshProUGUI[] texts = diveBtn.GetComponentsInChildren<TextMeshProUGUI>(true);
+			TextMeshProUGUI fallback = null;
+			for (int i = 0; i < texts.Length; i++)
+			{
+				TextMeshProUGUI t = texts[i];
+				if (t == null) continue;
+				if (fallback == null) fallback = t;
+
+				foreach (MonoBehaviour mb in t.GetComponents<MonoBehaviour>())
+				{
+					if (mb != null && mb.GetType().Name.IndexOf("LocalizeTextMesh", System.StringComparison.OrdinalIgnoreCase) >= 0)
+						return t;
+				}
+			}
+			return fallback;
+		}
+
+		private static void RestoreDefaultDiveButtonText(TextMeshProUGUI btnTxt)
+		{
+			if (btnTxt == null)
+				return;
+
+			if (IsValidDefaultDiveButtonLabel(_defaultDiveButtonText))
+				btnTxt.text = _defaultDiveButtonText;
+
+			foreach (MonoBehaviour mb in btnTxt.GetComponents<MonoBehaviour>())
+			{
+				if (mb != null && mb.GetType().Name.IndexOf("LocalizeTextMesh", System.StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					mb.enabled = false;
+					mb.enabled = true;
+					break;
+				}
+			}
+
+			if (!IsValidDefaultDiveButtonLabel(btnTxt.text))
+			{
+				string loc = Singleton<LocUtility>.HasInstance()
+					? Singleton<LocUtility>.Instance.GetLocStringText("inputHint_dive")
+					: null;
+				btnTxt.text = !string.IsNullOrEmpty(loc) && loc != "inputHint_dive" ? loc : "DIVE";
+			}
+		}
+
 		[HarmonyPatch("UpdateSurvivorList")]
 		[HarmonyPostfix]
 		private static void UpdateSurvivorList_Postfix(MenuDivingDeck __instance)
@@ -40,16 +125,29 @@ namespace DiveOrDieCoop.Patches
 		}
 
 		[HarmonyPatch("UpdateSelectedSurvivor")]
+		[HarmonyPatch("UpdateSelectedSurvivorStats")]
 		[HarmonyPostfix]
 		private static void UpdateSelectedSurvivor_Postfix(MenuDivingDeck __instance)
 		{
-			NetworkManager net = NetworkManager.Instance;
-
-			if (net == null || !net.IsConnected || net.ConnectedPeers.Count == 0)
-				return;
-
 			Button diveBtn =
 				AccessTools.Field(typeof(MenuDivingDeck), "_diveButton")?.GetValue(__instance) as Button;
+
+			if (diveBtn == null)
+				return;
+
+			TextMeshProUGUI btnTxt = FindDiveButtonLabel(diveBtn);
+
+			NetworkManager net = NetworkManager.Instance;
+			if (net == null || !net.IsConnected || net.ConnectedPeers.Count == 0)
+			{
+				if (_hasCoopOverride)
+				{
+					_hasCoopOverride = false;
+					diveBtn.interactable = true;
+					RestoreDefaultDiveButtonText(btnTxt);
+				}
+				return;
+			}
 
 			GameObject cannotDiveGo =
 				AccessTools.Field(typeof(MenuDivingDeck), "_cannotDiveGo")?.GetValue(__instance) as GameObject;
@@ -60,12 +158,10 @@ namespace DiveOrDieCoop.Patches
 			SurvivorPortrait selectedPortrait =
 				AccessTools.Field(typeof(MenuDivingDeck), "_selectedSurvivorPortrait")?.GetValue(__instance) as SurvivorPortrait;
 
-			if (diveBtn == null || selectedPortrait?.GetData() == null)
+			if (selectedPortrait?.GetData() == null)
 				return;
 
 			SurvivorData selectedSurvivor = selectedPortrait.GetData();
-			TextMeshProUGUI btnTxt = diveBtn.GetComponentInChildren<TextMeshProUGUI>();
-
 			DiveTransitionManager transition = DiveTransitionManager.Instance;
 
 			if (transition != null &&
@@ -81,6 +177,17 @@ namespace DiveOrDieCoop.Patches
 
 				return;
 			}
+
+			if (!selectedSurvivor.CanDive())
+				return;
+
+			if (btnTxt != null && __instance.IsDisplayed && diveBtn.gameObject.activeInHierarchy &&
+				string.IsNullOrEmpty(_defaultDiveButtonText) && IsValidDefaultDiveButtonLabel(btnTxt.text))
+			{
+				_defaultDiveButtonText = btnTxt.text;
+			}
+
+			_hasCoopOverride = true;
 
 			if (!net.IsHost)
 			{
@@ -152,14 +259,6 @@ namespace DiveOrDieCoop.Patches
 
 			if (!net.IsHost)
 			{
-				/*
-				 * IMPORTANT:
-				 * The client NEVER calls the native DiveButton implementation.
-				 *
-				 * The current Hub selection remains intact, including the
-				 * client's selected surface/location. ToggleClientReady only
-				 * transmits staging information. It does NOT load _Diving.
-				 */
 				transition.LocalClaimedSurvivor = selectedSurvivor;
 				transition.ToggleClientReady(selectedSurvivor.Id);
 
@@ -178,13 +277,51 @@ namespace DiveOrDieCoop.Patches
 			transition.PeerSurvivorClaims[PeerInfo.HostPeerId] =
 				$"{selectedSurvivor.Id}|{selectedSurvivor.GraphicsData?.SkinId ?? string.Empty}";
 
-			/*
-			 * Only the HOST gets here.
-			 *
-			 * The host's currently selected Hub surface/location is used as
-			 * the authoritative expedition location.
-			 */
+			ProgressionState prog = Singleton<GameState>.HasInstance() ? Singleton<GameState>.Instance.ProgressionState : null;
+			CampState camp = Singleton<GameState>.HasInstance() ? Singleton<GameState>.Instance.CampState : null;
+			bool shouldShowSpotPopup =
+				(prog?.surfaceSpotsDiscovered != null && prog.surfaceSpotsDiscovered.Count > 1) ||
+				(camp != null && camp.IsStructureActivelyManned("DIVINGDECK"));
+
+			DivingDeckSelectSpotPopup spotPopup =
+				AccessTools.Field(typeof(MenuDivingDeck), "_selectSpotPopup")?.GetValue(__instance) as DivingDeckSelectSpotPopup;
+
+			if (shouldShowSpotPopup && spotPopup != null)
+			{
+				if (spotPopup.IsDisplayed)
+					return false;
+
+				if (prog != null)
+					prog.divingState = null;
+
+				return true;
+			}
+
 			transition.HostLaunchSynchronizedDive();
+			return false;
+		}
+	}
+
+	[HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.LoadScene), new[] { typeof(SceneLoader.eScene), typeof(bool), typeof(bool), typeof(bool) })]
+	internal static class MenuDivingDeck_HostLaunchGuard_Patch
+	{
+		[HarmonyPrefix]
+		private static bool Prefix(SceneLoader.eScene scene)
+		{
+			if (scene != SceneLoader.eScene.Diving || DiveTransitionManager.IsLaunchingSynchronizedDive)
+				return true;
+
+			if (SceneManager.GetActiveScene().name != "_Hub")
+				return true;
+
+			NetworkManager net = NetworkManager.Instance;
+			if (net == null || !net.IsConnected || !net.IsHost || net.ConnectedPeers.Count == 0)
+				return true;
+
+			DiveTransitionManager transition = DiveTransitionManager.Instance;
+			if (transition != null && transition.AreAllPeersReady())
+				transition.HostLaunchSynchronizedDive(preserveExistingDivingState: true);
+
 			return false;
 		}
 	}

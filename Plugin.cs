@@ -17,8 +17,22 @@ namespace DiveOrDieCoop
 	[BepInPlugin(PluginInfo.GUID, PluginInfo.NAME, PluginInfo.VERSION)]
 	public sealed class Plugin : BaseUnityPlugin
 	{
+		private static Plugin _instance;
+
+		public static bool VerboseEnemySyncLogs { get; private set; }
+
+		public static void SetVerboseEnemySyncLogs(bool enabled)
+		{
+			if (_instance != null && _instance._verboseEnemySyncConfig != null)
+				_instance._verboseEnemySyncConfig.Value = enabled;
+			else
+				VerboseEnemySyncLogs = enabled;
+		}
+
 		private void Awake()
 		{
+			_instance = this;
+
 			this._playerNameConfig = this.Config.Bind("Network", "PlayerName", "Diver", "Name shown to other players during handshake.");
 			this._portConfig = this.Config.Bind("Network", "Port", 27511, "TCP port used for LAN hosting.");
 			this._discoveryPortConfig = this.Config.Bind("Network", "DiscoveryPort", LanHostDiscovery.DefaultDiscoveryPort, "UDP port used for LAN host discovery broadcasts.");
@@ -26,6 +40,9 @@ namespace DiveOrDieCoop
 				new ConfigDescription(
 					"Maximum peers a hosted lobby accepts. Capped at 12: with a 20-character roster, 6-8 are typically manning buildings and unavailable to dive, so 12 concurrent divers is the practical ceiling.",
 					new AcceptableValueRange<int>(2, 12)));
+			this._verboseEnemySyncConfig = this.Config.Bind("Debug", "VerboseEnemySyncLogs", false, "Enable verbose enemy synchronization diagnostics (spawn batches, damage RPCs, tentacle cuts, spider grabs).");
+			VerboseEnemySyncLogs = this._verboseEnemySyncConfig.Value;
+			this._verboseEnemySyncConfig.SettingChanged += (_, __) => VerboseEnemySyncLogs = this._verboseEnemySyncConfig.Value;
 
 			this._harmony = new Harmony(PluginInfo.GUID);
 			this._harmony.PatchAll();
@@ -156,7 +173,7 @@ namespace DiveOrDieCoop
 		private ConfigEntry<int> _portConfig;
 		private ConfigEntry<int> _discoveryPortConfig;
 		private ConfigEntry<int> _maxPlayersConfig;
+		private ConfigEntry<bool> _verboseEnemySyncConfig;
 		private Harmony _harmony;
 	}
 }
-

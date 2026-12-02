@@ -298,4 +298,81 @@ namespace DiveOrDieCoop.Networking.Protocol
 			}
 		}
 	}
+
+	[System.Flags]
+	public enum CollectibleSpawnFlags : byte
+	{
+		None = 0,
+		UseDropPrefab = 1 << 0,
+		IsBlessed = 1 << 1,
+		IsUnique = 1 << 2,
+		KeenEyed = 1 << 3
+	}
+
+	public struct CollectibleSpawnEntry
+	{
+		public int NetId;
+		public string ItemId;
+		public string UniqueSubId;
+		public float PosX;
+		public float PosY;
+		public float PosZ;
+		public CollectibleSpawnFlags Flags;
+	}
+
+	public sealed class CollectibleSpawnBatchMessage
+	{
+		public List<CollectibleSpawnEntry> Entries = new List<CollectibleSpawnEntry>();
+
+		public NetMessage ToNetMessage()
+		{
+			using (MemoryStream stream = new MemoryStream())
+			using (BinaryWriter writer = new BinaryWriter(stream))
+			{
+				writer.Write(this.Entries.Count);
+				for (int i = 0; i < this.Entries.Count; i++)
+				{
+					CollectibleSpawnEntry e = this.Entries[i];
+					writer.Write(e.NetId);
+					EntitySyncBatchMessage.WriteString(writer, e.ItemId);
+					EntitySyncBatchMessage.WriteString(writer, e.UniqueSubId);
+					writer.Write(e.PosX);
+					writer.Write(e.PosY);
+					writer.Write(e.PosZ);
+					writer.Write((byte)e.Flags);
+				}
+
+				return new NetMessage(
+					MessageType.CollectibleSpawnBatch,
+					stream.ToArray());
+			}
+		}
+
+		public static CollectibleSpawnBatchMessage FromPayload(byte[] payload)
+		{
+			using (MemoryStream stream = new MemoryStream(payload))
+			using (BinaryReader reader = new BinaryReader(stream))
+			{
+				CollectibleSpawnBatchMessage msg = new CollectibleSpawnBatchMessage();
+				int count = reader.ReadInt32();
+				msg.Entries.Capacity = count;
+
+				for (int i = 0; i < count; i++)
+				{
+					msg.Entries.Add(new CollectibleSpawnEntry
+					{
+						NetId = reader.ReadInt32(),
+						ItemId = EntitySyncBatchMessage.ReadString(reader),
+						UniqueSubId = EntitySyncBatchMessage.ReadString(reader),
+						PosX = reader.ReadSingle(),
+						PosY = reader.ReadSingle(),
+						PosZ = reader.ReadSingle(),
+						Flags = (CollectibleSpawnFlags)reader.ReadByte()
+					});
+				}
+
+				return msg;
+			}
+		}
+	}
 }

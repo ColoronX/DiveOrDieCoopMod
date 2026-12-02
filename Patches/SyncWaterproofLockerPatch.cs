@@ -47,7 +47,7 @@ namespace DiveOrDieCoop.Patches
 						msg.PosY,
 						"Locker_" + uniqueId,
 						uniqueId,
-						9,
+						16,
 						new InventoryState()
 					);
 
@@ -104,7 +104,7 @@ namespace DiveOrDieCoop.Patches
 				posY,
 				"Locker_" + uniqueId,
 				uniqueId,
-				9,
+				16,
 				new InventoryState()
 			);
 
@@ -129,27 +129,70 @@ namespace DiveOrDieCoop.Patches
 				return;
 
 			PersistentContainer target = FindLockerById(uniqueId);
-			if (target == null)
-				return;
-
 			GameObject shell = null;
 
-			var spawnedDict = AccessTools.Field(typeof(PersistentPoolItemManager), "_spawnedLockers")
-				?.GetValue(Singleton<PersistentPoolItemManager>.Instance)
-				as Dictionary<PersistentContainer, PersistentPoolObject>;
-
-			if (spawnedDict != null && spawnedDict.TryGetValue(target, out PersistentPoolObject poolObj))
+			if (target != null && Singleton<PersistentPoolItemManager>.HasInstance())
 			{
-				if (poolObj?.collectibleObject?.transform.parent != null)
-					shell = poolObj.collectibleObject.transform.parent.gameObject;
+				var spawnedDict = AccessTools.Field(typeof(PersistentPoolItemManager), "_spawnedLockers")
+					?.GetValue(Singleton<PersistentPoolItemManager>.Instance)
+					as Dictionary<PersistentContainer, PersistentPoolObject>;
+
+				if (spawnedDict != null && spawnedDict.TryGetValue(target, out PersistentPoolObject poolObj))
+				{
+					if (poolObj?.collectibleObject != null)
+					{
+						if (Singleton<DivingInteractionManager>.HasInstance())
+							Singleton<DivingInteractionManager>.Instance.RemoveInteractable(poolObj.collectibleObject);
+
+						if (poolObj.collectibleObject.transform.parent != null)
+							shell = poolObj.collectibleObject.transform.parent.gameObject;
+					}
+				}
+			}
+
+			// Fallback: locate the Locker component directly by UniqueId in case poolObj was missing or stale.
+			FieldInfo lockerContainerField = AccessTools.Field(typeof(Locker), "_persistentContainer");
+			foreach (Locker locker in UnityEngine.Object.FindObjectsByType<Locker>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+			{
+				if (locker == null) continue;
+				PersistentContainer c = lockerContainerField?.GetValue(locker) as PersistentContainer;
+				if (c != null && c.UniqueId == uniqueId)
+				{
+					if (Singleton<DivingInteractionManager>.HasInstance())
+					{
+						Singleton<DivingInteractionManager>.Instance.RemoveInteractable(locker);
+						if (locker.collectibleObject != null)
+							Singleton<DivingInteractionManager>.Instance.RemoveInteractable(locker.collectibleObject);
+					}
+
+					if (shell == null)
+						shell = ResolveLockerShellRoot(locker.transform);
+				}
+			}
+
+			// If the local player currently has this deleted locker open, close LockerWidget cleanly.
+			if (Singleton<DivingUIOrchestrator>.HasInstance())
+			{
+				LockerWidget widget = Singleton<DivingUIOrchestrator>.Instance.GetWidget<LockerWidget>();
+				if (widget != null)
+				{
+					PersistentContainer openContainer = AccessTools.Field(typeof(LockerWidget), "_persistentContainer")
+						?.GetValue(widget) as PersistentContainer;
+					if (openContainer != null && openContainer.UniqueId == uniqueId)
+						widget.Hide();
+				}
 			}
 
 			IsApplyingRemoteLocker = true;
 
 			try
 			{
-				gs.PoolState.RemovePersistentContainer(target);
-				Singleton<PersistentPoolItemManager>.Instance.DespawnLocker(target);
+				if (target != null)
+				{
+					gs.PoolState.RemovePersistentContainer(target);
+					if (Singleton<PersistentPoolItemManager>.HasInstance())
+						Singleton<PersistentPoolItemManager>.Instance.DespawnLocker(target);
+				}
 
 				if (shell != null)
 					UnityEngine.Object.Destroy(shell);
@@ -158,6 +201,54 @@ namespace DiveOrDieCoop.Patches
 			{
 				IsApplyingRemoteLocker = false;
 			}
+		}
+
+		private static GameObject ResolveLockerShellRoot(Transform t)
+		{
+			Transform cur = t;
+			while (cur.parent != null && cur.parent.name != "Collectibles parent")
+				cur = cur.parent;
+			return cur.gameObject;
+		}
+
+		[HarmonyPatch(typeof(Locker), nameof(Locker.Interact))]
+		[HarmonyPrefix]
+		private static bool Locker_Interact_Guard_Prefix(Locker __instance)
+		{
+			if (__instance == null)
+				return false;
+
+			PersistentContainer container = AccessTools.Field(typeof(Locker), "_persistentContainer")
+				?.GetValue(__instance) as PersistentContainer;
+			if (container == null || FindLockerById(container.UniqueId) == null)
+			{
+				if (Singleton<DivingInteractionManager>.HasInstance())
+					Singleton<DivingInteractionManager>.Instance.RemoveInteractable(__instance);
+				UnityEngine.Object.Destroy(ResolveLockerShellRoot(__instance.transform));
+				return false;
+			}
+
+			return true;
+		}
+
+		[HarmonyPatch(typeof(Locker), nameof(Locker.OnPopupClose))]
+		[HarmonyPrefix]
+		private static bool Locker_OnPopupClose_Guard_Prefix(Locker __instance)
+		{
+			if (__instance == null || __instance.collectibleObject != null)
+				return true;
+
+			// Recover input & timescale if the locker's collectible was destroyed while open
+			AccessTools.Method(typeof(Locker), "ResetTimescale")?.Invoke(__instance, null);
+			AccessTools.Method(typeof(Locker), "ResetInputLock")?.Invoke(__instance, null);
+			if (Singleton<DivingInteractionManager>.HasInstance())
+				Singleton<DivingInteractionManager>.Instance.RemoveInteractable(__instance);
+			if (Singleton<PlayerController>.HasInstance() && Singleton<PlayerController>.Instance != null)
+			{
+				Singleton<PlayerController>.Instance.PlayerInput?.SwitchCurrentActionMap("Player");
+				Singleton<PlayerController>.Instance.SetStoppedMovement(false);
+			}
+			return false;
 		}
 
 		private static void ApplyItemChange(string value, bool add)

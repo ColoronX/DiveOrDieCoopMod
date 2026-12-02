@@ -141,7 +141,7 @@ namespace DiveOrDieCoop.Patches
 		[HarmonyPrefix]
 		private static bool BlockDestructiveJsonSync()
 		{
-			var fishingHut = UnityEngine.Object.FindObjectOfType<MenuFishingHut>();
+			var fishingHut = UnityEngine.Object.FindAnyObjectByType<MenuFishingHut>();
 			if (fishingHut != null && fishingHut.IsDisplayed)
 			{
 				return false; 

@@ -9,6 +9,7 @@ namespace DiveOrDieCoop.Networking
 		public int MaxPlayers { get; set; }
 		public Guid LocalPlayerId { get; set; }
 		public string LocalPlayerName { get; set; }
+		public Func<string> BusyReasonProvider { get; set; }
 	}
 
 	public sealed class ClientConnectParams
@@ -33,7 +34,7 @@ namespace DiveOrDieCoop.Networking
 		void StopHost();
 		void Connect(ClientConnectParams connectParams);
 		void Disconnect();
-		void Send(int peerId, NetMessage message);
-		void SendToHost(NetMessage message);
+		void Send(int peerId, NetMessage message, bool reliable = true);
+		void SendToHost(NetMessage message, bool reliable = true);
 	}
 }

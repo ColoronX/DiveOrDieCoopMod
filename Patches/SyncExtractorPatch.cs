@@ -123,7 +123,7 @@ namespace DiveOrDieCoop.Patches
 			ExtractorLocationTrigger closest = null;
 			float minDistance = float.MaxValue;
 
-			foreach (ExtractorLocationTrigger trigger in UnityEngine.Object.FindObjectsOfType<ExtractorLocationTrigger>())
+			foreach (ExtractorLocationTrigger trigger in UnityEngine.Object.FindObjectsByType<ExtractorLocationTrigger>(FindObjectsSortMode.None))
 			{
 				if (trigger == null)
 					continue;

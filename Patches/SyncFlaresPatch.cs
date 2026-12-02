@@ -38,7 +38,7 @@ namespace DiveOrDieCoop.Patches
 			int flareId = _nextFlareId++;
 			Rigidbody2D rb = __instance.GetComponent<Rigidbody2D>();
 			Vector3 pos = __instance.transform.position;
-			Vector2 velocity = rb != null ? rb.velocity : Vector2.zero;
+			Vector2 velocity = rb != null ? rb.linearVelocity : Vector2.zero;
 			float remainingDuration = GetRemainingDuration(__instance);
 
 			__instance.OnFlareDestroyed += delegate
@@ -190,7 +190,7 @@ namespace DiveOrDieCoop.Patches
 
 				Rigidbody2D rb = clone.GetComponent<Rigidbody2D>();
 				if (rb != null)
-					rb.velocity = new Vector2(msg.VelX, msg.VelY);
+					rb.linearVelocity = new Vector2(msg.VelX, msg.VelY);
 
 				FlareObject remoteFlare = clone.GetComponent<FlareObject>();
 				if (remoteFlare == null)

@@ -28,7 +28,9 @@ namespace DiveOrDieCoop.Networking.Protocol
 		RemoveMapMarker = 22,
 		AltarWorship = 23,
 		LevelUpSurvivor = 24,
-		SkipDay = 25
+		SkipDay = 25,
+		SetSurvivorLoadoutSlot = 26,
+		NotifyObjective = 27
 	}
 
 	public sealed class HubActionMessage
@@ -70,4 +72,3 @@ namespace DiveOrDieCoop.Networking.Protocol
 		}
 	}
 }
-

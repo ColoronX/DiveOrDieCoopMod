@@ -43,6 +43,20 @@ namespace DiveOrDieCoop.Networking.Protocol
 		BeaconSync = 39,
 		ExtractorSync = 40,
 		BloodGateSync = 41,
-		LockerSync = 42
+		LockerSync = 42,
+
+		EntitySpawnBatch = 43,
+		EntityAnim = 44,
+		EntityPacify = 45,
+		EntityHurtFeedback = 46,
+
+		MineDetonated = 47,
+		TentacleCut = 48,
+		DamageLatchedLeeches = 49,
+		SpiderGrab = 50,
+		TentacleGroupState = 51,
+		ToolVfx = 52,
+		CollectibleSpawnBatch = 53,
+		MapFogSync = 54
 	}
 }

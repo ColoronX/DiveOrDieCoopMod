@@ -89,8 +89,9 @@ namespace DiveOrDieCoop.Patches
 	{
 		private static IEnumerable<MethodBase> TargetMethods()
 		{
+			const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 			foreach (Type type in new[] { typeof(FogRevealController), typeof(MenuLibraryTabMap) })
-				foreach (MethodInfo method in type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic))
+				foreach (MethodInfo method in type.GetMethods(flags))
 					if (!method.IsAbstract && !method.IsGenericMethodDefinition && method.GetMethodBody() != null)
 						yield return method;
 		}
