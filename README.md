@@ -2,7 +2,7 @@
 
 An experimental multiplayer/co-op mod for **DIVE or DIE: Children of Rain**, built using BepInEx 5, Harmony, and Steamworks.NET. Includes Steam lobby support and LAN networking code.
 
-> **Project status:** Early development (v0.0.2). Multiplayer synchronization is a work in progress; expect bugs and desyncs. Back up your saves before testing.
+> **Project status:** Active development (v0.1.0). Multiplayer synchronization is a work in progress; however enemies should be synced now. Report any bugs and issues.
 
 ## Features
 
